@@ -883,3 +883,28 @@ def test_one_sound_cut_by_the_clip_limit_is_one_alert(tmp_path):
     app._detect, app.states = (lambda n: None), {}
     app.process(noise(1.5))
     assert len(app.publisher.sent) == 2
+
+
+
+def test_labels_to_check_come_in_fair_test_order(tmp_path):
+    from sounddetector.classifier import report_path
+    from sounddetector.web import Server
+
+    cfg = config.load(None)
+    cfg["data_dir"] = str(tmp_path)
+    store = ClipStore(tmp_path)
+    ids = [store.save(noise(2), {"source": "door"}, enforce_rate=False)["id"] for _ in range(4)]
+    for i, label in zip(ids, ("knock", "knock", "knock", "footsteps"), strict=True):
+        store.set_label(i, label)
+    server = Server(cfg, store)
+    path = report_path(tmp_path, "knock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"clip_scores": [{"id": ids[0], "label": "knock", "score": 0.9},
+                                                {"id": ids[1], "label": "knock", "score": 0.1},
+                                                {"id": ids[3], "label": "footsteps", "score": 0.95}]}))
+    page = server.list_clips({"label": "knock", "sort": "fair_low"})["clips"]
+    # The doubtful knock first; one labeled after the training has no fair score and comes last.
+    assert [c["id"] for c in page] == [ids[1], ids[0], ids[2]]
+    assert page[0]["fair_score"] == 0.1 and "fair_score" not in page[2]
+    page = server.list_clips({"label": "negative", "sort": "fair_high"})["clips"]
+    assert [c["id"] for c in page] == [ids[3]]

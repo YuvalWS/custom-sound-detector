@@ -131,6 +131,8 @@ a { color: var(--accent); cursor: pointer; }
         <option value="unlabeled:oldest">Unlabeled, oldest first</option>
         <option value="unlabeled:score">Unlabeled, highest knock score first</option>
         <option value="detected:newest">Detections (to catch false alarms)</option>
+        <option value="knock:fair_low">Knocks the model doubts most (check the label)</option>
+        <option value="negative:fair_high">Other sounds the model hears as knocks (check the label)</option>
         <option value="not_knock:newest">"Not a knock" without a category</option>
         <option value="all:newest">Everything, newest first</option>
       </select>
@@ -189,7 +191,7 @@ a { color: var(--accent); cursor: pointer; }
       <select id="b-label"></select>
       <select id="b-sort">
         <option value="newest">Newest</option><option value="oldest">Oldest</option>
-        <option value="score">Highest knock score</option><option value="loudest">Loudest</option>
+        <option value="score">Highest knock score</option><option value="fair_low">Lowest fair-test score</option><option value="fair_high">Highest fair-test score</option><option value="loudest">Loudest</option>
         <option value="suggestion">Most confident suggestion</option>
       </select>
       <select id="b-suggested" aria-label="Filter by suggested label"></select>
@@ -461,11 +463,13 @@ async function showClip() {
   for (const d of clip.detections || []) best[d.target] = Math.max(best[d.target] || 0, d.score);
   const det = Object.keys(best).length ? `<span class="chip" style="background:var(--accent);color:var(--accent-text)">detected: ${esc(Object.entries(best).map(([t, sc]) => `${pretty(t)} ${sc.toFixed(2)}`).join(", "))}</span>` : "";
   const score = clip.scores && clip.scores.knock !== undefined ? `<span>knock score <span class="scorebar"><i style="width:${Math.round(clip.scores.knock * 100)}%"></i></span> ${clip.scores.knock.toFixed(2)}</span>` : "";
+  // The score the model gave it in the fair test, before it had learned from this clip's label.
+  const fairScore = clip.fair_score !== undefined ? `<span title="Score in the last training's fair test, by a model that hadn't seen this clip">fair-test score ${clip.fair_score.toFixed(2)}</span>` : "";
   const src = clip.imported_from ? `<span class="muted">from ${esc(clip.imported_from)}${clip.import_offset != null ? ` at ${clip.import_offset} s` : ""}</span>` :
     clip.split_from ? `<span class="muted">split from ${esc(clip.split_from)} at ${clip.split_offset} s</span>` : "";
   const cv = clip.cv_score != null ? `<span class="chip" title="Score when the model had not seen this clip (cross-validation)">cross-validated ${clip.cv_score.toFixed(2)}</span>` : "";
   $("clip-meta").innerHTML = `<b>${esc(fmtTime(clip.recorded_at))}</b><span class="muted">${clip.duration}s</span>` +
-    (clip.peak_dbfs != null ? `<span class="muted">peak ${clip.peak_dbfs} dBFS</span>` : "") + score + src +
+    (clip.peak_dbfs != null ? `<span class="muted">peak ${clip.peak_dbfs} dBFS</span>` : "") + score + fairScore + src +
     `<span>label: <span class="label-tag ${clip.label === "knock" ? "knock" : clip.label ? "" : "none"}">${esc(pretty(clip.label))}</span></span>` + cv + det +
     `<a class="small muted clip-id" title="Clip name: click to copy">${esc(clip.id)}</a>`;
   $("clip-hints").innerHTML = (clip.hints || []).map(([n, s]) => `<span class="chip" title="Stock YAMNet guess">${esc(n)} ${s}</span>`).join("") || "";
@@ -707,7 +711,7 @@ function renderBrowse() {
     <td class="num hide-sm">${c.duration}s</td><td class="num hide-sm">${c.peak_dbfs ?? ""}</td>
     <td class="hide-sm small">${esc((c.hints || []).map(([n, s]) => `${n} ${s}`).join(", "))}</td>
     <td class="small">${c.label_suggestions?.length ? `${esc(pretty(c.label_suggestions[0][0]))} ${Math.round(c.label_suggestions[0][1] * 100)}%` : ""}</td>
-    <td class="num">${c.scores?.knock !== undefined ? c.scores.knock.toFixed(2) : ""}</td>
+    <td class="num">${c.scores?.knock !== undefined ? c.scores.knock.toFixed(2) : ""}${c.fair_score !== undefined ? `<div class="small muted" title="Fair-test score in the last training">fair ${c.fair_score.toFixed(2)}</div>` : ""}</td>
     <td><span class="label-tag ${c.label === "knock" ? "knock" : c.label ? "" : "none"}">${esc(pretty(c.label))}</span></td></tr>`).join("");
   showSelection();
 }
@@ -775,6 +779,18 @@ async function loadSuggestReport() {
     <table><thead><tr><th>Label</th><th class="num">Clips</th><th class="num">First suggestion right</th><th class="num">In top 3</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 let VIEWING = "active";  // which model's report is shown
+// False alarms in the fair test: how many labeled everyday sounds passed, their share, and what
+// that means a week at the detector's usual number of sounds a day.
+function falseAlarms(m) {
+  const fp = m.cv?.false_positives;
+  if (fp === undefined || fp === null) return "?";
+  const neg = (m.clips ?? 0) - (m.positive_clips ?? 0);
+  const share = neg > 0 ? ` <span class="muted small">of ${neg} (${(100 * fp / neg).toFixed(1)}%)</span>` : "";
+  const week = m.false_alarms_per_week !== undefined && m.false_alarms_per_week !== null
+    ? `<div class="muted small">≈ ${Math.round(m.false_alarms_per_week)} a week</div>` : "";
+  return `${fp}${share}${week}`;
+}
+
 async function loadModels() {
   const target = $("t-target").value || "knock";
   const res = await api(`/api/models?target=${encodeURIComponent(target)}`).catch(() => null);
@@ -787,8 +803,8 @@ async function loadModels() {
     return `<tr class="${m.id === VIEWING ? "sel" : ""}">
       <td>${esc(fmtTime(m.trained_at))}${m.active ? ` <b class="small" style="color:var(--good)">active</b>` : ""}</td>
       <td class="num">${m.clips ?? "?"}</td><td class="num">${m.positive_clips ?? "?"}</td>
-      <td class="num">${cv.recall !== undefined ? `${Math.round(cv.recall * 100)}%` : "?"}</td>
-      <td class="num">${cv.false_positives ?? "?"}</td>
+      <td class="num">${cv.recall !== undefined ? `${Math.round(cv.recall * 100)}%` : "?"}${cv.true_positives !== undefined ? ` <span class="muted small">${cv.true_positives}/${m.positive_clips}</span>` : ""}</td>
+      <td class="num">${falseAlarms(m)}</td>
       <td class="num">${m.threshold !== undefined && m.threshold !== null ? m.threshold.toFixed(2) : "?"}${m.sustain ? ` <span class="muted small">${m.sustain.toFixed(1)} s</span>` : ""}</td>
       <td class="num">${m.maybe_threshold !== undefined && m.maybe_threshold !== null ? m.maybe_threshold.toFixed(2) : ""}</td>
       <td>${m.has_report ? (m.id === VIEWING ? `<span class="small muted">shown below</span>` : `<a data-view="${esc(m.id)}">results</a>`) : `<span class="small muted">no report</span>`}</td>

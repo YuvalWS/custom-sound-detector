@@ -115,8 +115,10 @@ DEFAULTS: dict = {
         "session_days": 90,
     },
     "training": {
-        # Inverse regularisation strength of the logistic regression.
-        "C": 1.0,
+        # Inverse regularisation strength of the logistic regression. Lower is simpler: 0.01 found
+        # 54 of 78 knocks in the fair test at 3 false alarms, against 45 at 1.0 (2026-11-30,
+        # 1,050 clips); 1.0 fits each labeled clip too closely to carry over to new ones.
+        "C": 0.01,
         "min_positive_clips": 5,
         "min_negative_clips": 10,
         # The threshold is set so that the model would have raised at most this many false

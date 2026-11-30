@@ -81,6 +81,7 @@ class Server:
         self.app = app  # None when the UI runs on its own (`sound-detector ui`)
         self.jobs = Jobs()
         self.keys = ApiKeys(cfg["data_dir"])
+        self._fair_cache: dict = {}
         self._yamnet = None
         self._yamnet_lock = threading.Lock()
 
@@ -227,6 +228,25 @@ class Server:
             tar.addfile(info, io.BytesIO(data))
         return manifest
 
+    def fair_scores(self, target: str) -> dict[str, float]:
+        """Each labeled clip's fair-test score in the active model's report, cached by file time."""
+        from .classifier import report_path
+
+        path = report_path(self.cfg["data_dir"], target)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return {}
+        cached = self._fair_cache.get(target)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        try:
+            scores = {c["id"]: c["score"] for c in json.loads(path.read_text()).get("clip_scores", [])}
+        except (OSError, ValueError):
+            scores = {}
+        self._fair_cache[target] = (mtime, scores)
+        return scores
+
     def list_clips(self, q: dict) -> dict:
         label = q.get("label", "unlabeled")
         clips = self.store.all()
@@ -258,6 +278,13 @@ class Server:
             clips.sort(key=lambda c: c["recorded_at"])
         elif sort == "score":
             clips.sort(key=lambda c: -(c.get("scores") or {}).get(target, -1))
+        elif sort in ("fair_low", "fair_high"):
+            # The fair-test score from the last training (the model that scored each clip had not
+            # seen it): knocks it doubts, or everyday sounds it hears as knocks, are where wrong
+            # labels hide. Clips labeled after that training have none and come last.
+            fair = self.fair_scores(target)
+            sign = 1 if sort == "fair_low" else -1
+            clips.sort(key=lambda c: (c["id"] not in fair, sign * fair.get(c["id"], 0)))
         elif sort == "suggestion":  # most confident suggestion first
             clips.sort(key=lambda c: -((c.get("label_suggestions") or [[None, -1]])[0][1]))
         elif sort == "loudest":
@@ -269,7 +296,10 @@ class Server:
             return {"total": total, "ids": [c["id"] for c in clips]}
         offset = int(q.get("offset", 0))
         limit = min(int(q.get("limit", 200)), 2000)
-        return {"total": total, "clips": clips[offset:offset + limit]}
+        page = clips[offset:offset + limit]
+        fair = self.fair_scores(q.get("target", KNOCK))
+        page = [{**c, "fair_score": fair[c["id"]]} if c["id"] in fair else c for c in page]
+        return {"total": total, "clips": page}
 
     def import_audio(self, body: bytes, name: str, label: str | None, split: bool) -> dict:
         if label and not valid_label(label):
