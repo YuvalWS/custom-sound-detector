@@ -1,6 +1,8 @@
-"""A trained one-vs-rest classifier for one label: logistic regression on YAMNet embeddings.
+"""A trained one-vs-rest classifier for one label, on YAMNet embeddings.
 
-Stored as plain JSON (a few kB), so the detector needs only numpy to run it.
+Stored as JSON: logistic regression as plain numbers (a few kB, numpy only), boosted trees as
+the pickled scikit-learn model (a few hundred kB). Model files are the detector's own, under
+its data directory, so unpickling them trusts nothing new.
 """
 
 from __future__ import annotations
@@ -19,10 +21,18 @@ class TargetModel:
     def __init__(self, data: dict):
         self.data = data
         self.target: str = data["target"]
-        self.mean = np.asarray(data["mean"], dtype=np.float32)
-        self.scale = np.asarray(data["scale"], dtype=np.float32)
-        self.coef = np.asarray(data["coef"], dtype=np.float32)
-        self.intercept = float(data["intercept"])
+        self.kind: str = data.get("kind", "logistic")
+        self._trees = None
+        if self.kind == "boosted_trees":
+            import base64
+            import pickle
+
+            self._trees = pickle.loads(base64.b64decode(data["trees"]))
+        else:
+            self.mean = np.asarray(data["mean"], dtype=np.float32)
+            self.scale = np.asarray(data["scale"], dtype=np.float32)
+            self.coef = np.asarray(data["coef"], dtype=np.float32)
+            self.intercept = float(data["intercept"])
         self.threshold = float(data["threshold"])
         # The looser "maybe" threshold (the threshold itself for models trained before it).
         self.maybe_threshold = min(float(data.get("maybe_threshold", self.threshold)), self.threshold)
@@ -32,6 +42,8 @@ class TargetModel:
         self.trained_at: str = data.get("trained_at", "")
 
     def predict(self, embeddings: np.ndarray) -> np.ndarray:
+        if self._trees is not None:
+            return self._trees.predict_proba(np.atleast_2d(embeddings).astype(np.float32))[:, 1]
         x = (np.atleast_2d(embeddings) - self.mean) / self.scale
         z = x @ self.coef + self.intercept
         return 1.0 / (1.0 + np.exp(-np.clip(z, -50, 50)))
@@ -88,7 +100,8 @@ def _summary(data: dict, report: dict | None) -> dict:
     out = {"trained_at": data.get("trained_at"), "threshold": data.get("threshold"),
            "maybe_threshold": data.get("maybe_threshold"), "sustain": data.get("sustain", 0.0),
            "clips": s.get("clips"), "positive_clips": s.get("positive_clips"), "cv": s.get("cv"),
-           "has_report": report is not None, "yamnet_sha256": data.get("yamnet_sha256", "")}
+           "has_report": report is not None, "yamnet_sha256": data.get("yamnet_sha256", ""),
+           "model": data.get("kind", "logistic")}
     rule = (report or {}).get("threshold_rule") or s.get("threshold_rule") or {}
     out["false_alarms_per_week"] = rule.get("estimated_per_week")
     return out

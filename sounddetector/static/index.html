@@ -781,6 +781,7 @@ async function loadSuggestReport() {
 let VIEWING = "active";  // which model's report is shown
 // False alarms in the fair test: how many labeled everyday sounds passed, their share, and what
 // that means a week at the detector's usual number of sounds a day.
+const MODEL_NAMES = { boosted_trees: "Boosted trees", logistic: "Logistic regression" };
 function falseAlarms(m) {
   const fp = m.cv?.false_positives;
   if (fp === undefined || fp === null) return "?";
@@ -802,6 +803,7 @@ async function loadModels() {
     const cv = m.cv || {};
     return `<tr class="${m.id === VIEWING ? "sel" : ""}">
       <td>${esc(fmtTime(m.trained_at))}${m.active ? ` <b class="small" style="color:var(--good)">active</b>` : ""}</td>
+      <td class="small">${esc(MODEL_NAMES[m.model] || "Logistic regression")}</td>
       <td class="num">${m.clips ?? "?"}</td><td class="num">${m.positive_clips ?? "?"}</td>
       <td class="num">${cv.recall !== undefined ? `${Math.round(cv.recall * 100)}%` : "?"}${cv.true_positives !== undefined ? ` <span class="muted small">${cv.true_positives}/${m.positive_clips}</span>` : ""}</td>
       <td class="num">${falseAlarms(m)}</td>
@@ -813,7 +815,7 @@ async function loadModels() {
   $("t-models").innerHTML = `<div class="panel"><b>Models</b>
     <p class="small muted" style="margin-top:4px">Every model trained, newest first. Each was tested on the labels you had when it was trained,
       so a later model is usually measured on more, and harder, clips. Making an older model active keeps the current one here, and rescores clips as chosen above.</p>
-    <div style="overflow-x:auto"><table><thead><tr><th>Trained</th><th class="num">Clips</th><th class="num">${esc(pretty(target))}</th>
+    <div style="overflow-x:auto"><table><thead><tr><th>Trained</th><th>Model</th><th class="num">Clips</th><th class="num">${esc(pretty(target))}</th>
       <th class="num">Found</th><th class="num">False alarms</th><th class="num">Threshold</th><th class="num">Maybe</th><th></th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>`;
   $("t-models").querySelectorAll("[data-view]").forEach((a) => a.onclick = () => { VIEWING = a.dataset.view; loadReport(); });
@@ -841,7 +843,7 @@ async function loadReport() {
     <td class="num">${c.max_score.toFixed(2)}</td><td class="num">${c.label === target ? `${c.above_threshold} found` : c.above_threshold ? `<b style="color:var(--bad)">${c.above_threshold} false</b>` : "0"}</td>
     <td><a data-review="${esc(c.label)}">review</a></td></tr>`).join("");
   $("t-report").innerHTML = `<div class="panel">
-    <div class="row" style="margin-bottom:12px"><b>${old ? "Previous model" : "Model"} for "${esc(pretty(target))}"</b><span class="muted small">trained ${esc(fmtTime(r.trained_at))}</span>
+    <div class="row" style="margin-bottom:12px"><b>${old ? "Previous model" : "Model"} for "${esc(pretty(target))}"</b><span class="muted small">${esc(MODEL_NAMES[r.model] || "Logistic regression")}, trained ${esc(fmtTime(r.trained_at))}</span>
       ${old ? `<span class="small" style="color:var(--warn)">not active</span> <a id="view-active">show the active one</a>` : ""}</div>
     <div class="cards">
       <div class="card"><div class="muted small">Clips used</div><div class="v">${r.clips}</div><div class="small muted">${r.positive_clips} ${esc(pretty(target).toLowerCase())}, ${r.negative_clips} other</div></div>
@@ -943,6 +945,8 @@ const FIELDS = [
     ["detection", "thresholds", "Threshold overrides", "map", "Optional, e.g. knock=0.8. Empty: the threshold training chose."],
   ]],
   ["Training", [
+    ["training", "model", "Model", "select", "What learns knock vs. not a knock from YAMNet's view of each sound. Boosted trees: a few hundred small decision trees, each correcting the ones before; they found more knocks in the fair test. Logistic regression: one weighted sum, faster to train. Applies from the next training; the Models list shows which each model used.",
+      [["boosted_trees", "Boosted trees"], ["logistic", "Logistic regression"]]],
     ["training", "false_alarms_per_week", "False alarms per week, at most", "number", "Training picks the threshold that finds the most sounds within this budget."],
     ["training", "maybe_per_week", "“Maybe” alerts per week, at most", "number", "A second, lower threshold for a quiet heads-up about soft knocks, published to MQTT as maybe_threshold."],
   ]],

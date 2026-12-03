@@ -37,7 +37,21 @@ class NotEnoughData(Exception):
     pass
 
 
-def _fit(X, y, C):
+MODEL_KINDS = ("boosted_trees", "logistic")
+
+
+def _fit(X, y, C, kind="logistic"):
+    """Fit the window classifier: plain parameters for logistic regression, the fitted trees otherwise."""
+    if kind == "boosted_trees":
+        from sklearn.ensemble import HistGradientBoostingClassifier
+
+        # A few hundred shallow trees, each correcting the ones before it. On 1,152 clips (88
+        # knocks, 2026-12-03) it found 62 knocks in the fair test against 55 for logistic
+        # regression, at the same 3 labeled false alarms (mean of 3 splits).
+        clf = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, class_weight="balanced",
+                                             random_state=0)
+        clf.fit(X, y)
+        return clf
     from sklearn.linear_model import LogisticRegression
 
     mean = X.mean(axis=0)
@@ -48,6 +62,8 @@ def _fit(X, y, C):
 
 
 def _predict(params, X):
+    if not isinstance(params, tuple):
+        return params.predict_proba(np.asarray(X, dtype=np.float32))[:, 1]
     mean, scale, coef, b = params
     z = ((X - mean) / scale) @ coef + b
     return 1.0 / (1.0 + np.exp(-np.clip(z, -50, 50)))
@@ -70,6 +86,18 @@ def _events_per_day(store: ClipStore) -> float | None:
 GRID = (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.93, 0.96, 0.98, 0.99)  # thresholds the report tabulates
 FLOOR = 0.5  # where the model itself starts to say "yes"; the budget can only raise it
 MAYBE_FLOOR = 0.2  # the "maybe" threshold may go lower: it is a quiet heads-up, not an alarm
+
+
+def _model_fields(final) -> dict:
+    """What the detector needs to run the model, for the JSON model file."""
+    if isinstance(final, tuple):
+        mean, scale, coef, b = final
+        return {"kind": "logistic", "mean": mean.round(6).tolist(), "scale": scale.round(6).tolist(),
+                "coef": np.asarray(coef).round(6).tolist(), "intercept": b}
+    import base64
+    import pickle
+
+    return {"kind": "boosted_trees", "trees": base64.b64encode(pickle.dumps(final)).decode()}
 
 
 def budget_threshold(neg_scores: np.ndarray, events_per_day: float | None, budget_per_week: float,
@@ -121,13 +149,14 @@ def options(cfg: dict) -> dict:
     return {"C": float(t["C"]), "min_pos": int(t["min_positive_clips"]), "min_neg": int(t["min_negative_clips"]),
             "false_alarms_per_week": float(t["false_alarms_per_week"]),
             "maybe_per_week": float(t["maybe_per_week"]),
+            "model": t.get("model") if t.get("model") in MODEL_KINDS else "logistic",
             "quieter_db": [float(g) for g in t.get("quieter_copies_db") or []],
             "min_dbfs": float(cfg["collection"]["min_dbfs"])}
 
 
 def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_pos: int = 5,
           min_neg: int = 10, false_alarms_per_week: float = 1.0, maybe_per_week: float = 7.0,
-          quieter_db=(), min_dbfs: float | None = None, progress=None) -> dict:
+          quieter_db=(), min_dbfs: float | None = None, progress=None, model: str = "logistic") -> dict:
     """Train, save <data_dir>/models/<target>.json and return the report (also saved)."""
     from sklearn.model_selection import StratifiedGroupKFold
 
@@ -179,7 +208,7 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
         mask = np.isin(groups, clip_ids)
         parts = [X[mask]] + [e for g in clip_ids for e in extra[g]]
         labels = [y[mask]] + [np.full(len(e), truth[g]) for g in clip_ids for e in extra[g]]
-        return _fit(np.concatenate(parts), np.concatenate(labels), C)
+        return _fit(np.concatenate(parts), np.concatenate(labels), C, model)
 
     n_splits = int(min(5, truth.sum(), (~truth).sum()))
     oof_probs: list = [np.zeros(1)] * len(used)  # held-out window scores of each clip
@@ -226,7 +255,7 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
     maybe_false = int(np.sum(oof[~truth] >= maybe_threshold))
 
     say("training the final model on all clips")
-    mean, scale, coef, b = fit(np.arange(len(used)))
+    final = fit(np.arange(len(used)))
 
     pred = oof >= threshold
     tp, fp, fn = int(np.sum(pred & truth)), int(np.sum(pred & ~truth)), int(np.sum(~pred & truth))
@@ -269,6 +298,7 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
         "maybe": {"threshold": maybe_threshold, "found": maybe_found, "false_alarms": maybe_false,
                   "rule": maybe["rule"]},
         "quieter_copies_db": list(quieter_db),
+        "model": model,
         "cv": {"true_positives": tp, "false_positives": fp, "missed": fn,
                "precision": round(tp / max(1, tp + fp), 3), "recall": round(tp / max(1, tp + fn), 3)},
         "categories": categories,
@@ -282,14 +312,11 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
         "threshold": threshold,
         "maybe_threshold": maybe_threshold,
         "sustain": sustain,
-        "mean": mean.round(6).tolist(),
-        "scale": scale.round(6).tolist(),
-        "coef": np.asarray(coef).round(6).tolist(),
-        "intercept": b,
+        **_model_fields(final),
         "yamnet_sha256": yamnet.sha256,
         "C": C,
         "summary": {k: report[k] for k in ("clips", "positive_clips", "negative_clips", "cv", "sustain",
-                                           "threshold_rule")},
+                                           "threshold_rule", "model")},
         # Which recordings, with the label each had then: a model stays traceable after a
         # label changes or a clip is deleted.
         "training_set": [[m["id"], m["label"], *([m["span"]] if m.get("span") else [])] for m in used],

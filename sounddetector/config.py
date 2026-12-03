@@ -119,6 +119,9 @@ DEFAULTS: dict = {
         # 54 of 78 knocks in the fair test at 3 false alarms, against 45 at 1.0 (2026-11-30,
         # 1,050 clips); 1.0 fits each labeled clip too closely to carry over to new ones.
         "C": 0.01,
+        # The classifier on top of YAMNet: boosted_trees (a few hundred small decision trees,
+        # each correcting the ones before) or logistic (one weighted sum, the C above).
+        "model": "boosted_trees",
         "min_positive_clips": 5,
         "min_negative_clips": 10,
         # The threshold is set so that the model would have raised at most this many false
@@ -156,7 +159,7 @@ EDITABLE = {
     "mqtt": ["enabled", "host", "port", "username", "password"],
     "collection": ["mode", "enabled", "debug_min_score", "min_dbfs", "trigger_db", "max_clips_per_hour", "max_disk_mb"],
     "detection": ["targets", "off_delay", "min_hits", "thresholds"],
-    "training": ["false_alarms_per_week", "maybe_per_week"],
+    "training": ["model", "false_alarms_per_week", "maybe_per_week"],
     "web": ["password"],
 }
 SECRETS = {("source", "password"), ("mqtt", "password"), ("web", "password")}
@@ -282,6 +285,8 @@ def save_settings(cfg: dict, changes: dict) -> dict:
             value = _coerce(DEFAULTS[section][key], value)
             if (section, key) == ("collection", "mode") and value not in COLLECTION_MODES:
                 raise ValueError(f"collection.mode: one of {', '.join(COLLECTION_MODES)}")
+            if (section, key) == ("training", "model") and value not in ("boosted_trees", "logistic"):
+                raise ValueError("training.model: boosted_trees or logistic")
             if (section, key) == ("collection", "debug_min_score") and not 0 <= value <= 1:
                 raise ValueError("collection.debug_min_score: between 0 and 1")
             current.setdefault(section, {})[key] = value

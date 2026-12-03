@@ -908,3 +908,26 @@ def test_labels_to_check_come_in_fair_test_order(tmp_path):
     assert page[0]["fair_score"] == 0.1 and "fair_score" not in page[2]
     page = server.list_clips({"label": "negative", "sort": "fair_high"})["clips"]
     assert [c["id"] for c in page] == [ids[3]]
+
+
+def test_boosted_trees_train_save_and_score(tmp_path):
+    from sounddetector.classifier import list_models, model_path
+    from sounddetector.train import train
+
+    store = ClipStore(tmp_path)
+    _labeled_dataset(store)
+    report = train(store, FakeYamNet(), "knock", tmp_path, model="boosted_trees")
+    assert report["model"] == "boosted_trees" and report["cv"]["true_positives"] > 0
+    data = json.loads(model_path(tmp_path, "knock").read_text())
+    assert data["kind"] == "boosted_trees" and "coef" not in data
+    model = load_targets(tmp_path, ["knock"], FakeYamNet.sha256)["knock"]
+    p = model.predict(np.zeros((3, 1024), dtype=np.float32))
+    assert p.shape == (3,) and ((p >= 0) & (p <= 1)).all()
+    # A logistic model trained after it is told apart in the Models list.
+    train(store, FakeYamNet(), "knock", tmp_path, model="logistic")
+    assert [m["model"] for m in list_models(tmp_path, "knock")] == ["logistic", "boosted_trees"]
+    cfg = config.load(None)
+    assert cfg["training"]["model"] == "boosted_trees"
+    from sounddetector.train import options
+
+    assert options(cfg)["model"] == "boosted_trees"
