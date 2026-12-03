@@ -834,6 +834,9 @@ async function loadReport() {
   if (!r) { $("t-report").innerHTML = `<div class="panel muted">No model for "${esc(pretty(target))}" yet.</div>`; return; }
   const old = VIEWING !== "active";
   const cv = r.cv, rule = r.threshold_rule || {};
+  // From the fair test: the target's clips below the threshold (lowest first), other clips at or above it.
+  const missedIds = r.clip_scores.filter((c) => c.label === target && c.score < r.threshold).map((c) => c.id).reverse();
+  const falseIds = r.clip_scores.filter((c) => c.label !== target && c.score >= r.threshold).map((c) => c.id);
   const rows = r.categories.map((c) => `<tr><td>${esc(pretty(c.label))}</td><td class="num">${c.clips}</td><td class="num">${c.mean_score.toFixed(2)}</td>
     <td class="num">${c.max_score.toFixed(2)}</td><td class="num">${c.label === target ? `${c.above_threshold} found` : c.above_threshold ? `<b style="color:var(--bad)">${c.above_threshold} false</b>` : "0"}</td>
     <td><a data-review="${esc(c.label)}">review</a></td></tr>`).join("");
@@ -857,14 +860,16 @@ async function loadReport() {
     <div class="panel"><b>What gets confused with "${esc(pretty(target))}"</b>
     <p class="small muted" style="margin-top:4px">Score each label's clips got. A high score on another label means it sounds like the target to the model: label more of it, and check those clips are labeled right.</p>
     <div style="overflow-x:auto"><table><thead><tr><th>Label</th><th class="num">Clips</th><th class="num">Mean score</th><th class="num">Max</th><th class="num">Above threshold</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
-    ${r.confusing.length ? `<p><a id="review-confusing">Review the ${r.confusing.length} clips the model got wrong</a> <span class="small muted">(a wrong label is the usual cause)</span></p>` : `<p class="small muted">The model got every clip right in cross-validation.</p>`}
+    ${r.confusing.length ? `<p>${missedIds.length ? `<a id="review-missed">Review the ${missedIds.length} missed ${esc(pretty(target).toLowerCase())} clips</a>, lowest score first` : ""}${missedIds.length && falseIds.length ? " · " : ""}${falseIds.length ? `<a id="review-false">Review the ${falseIds.length} false alarms</a>` : ""}
+      <span class="small muted">(scores from the fair test; a wrong label is the usual cause)</span></p>` : `<p class="small muted">The model got every clip right in cross-validation.</p>`}
     </div>`;
   const cvMap = new Map(r.clip_scores.map((c) => [c.id, c.score]));
   $("t-report").querySelectorAll("[data-review]").forEach((a) => a.onclick = () => {
     const ids = r.clip_scores.filter((c) => c.label === a.dataset.review).map((c) => c.id);
     openIds(ids, `${pretty(a.dataset.review)}, by ${pretty(target).toLowerCase()} score`, null, cvMap);
   });
-  const rc = $("review-confusing"); if (rc) rc.onclick = () => openIds(r.confusing.map((c) => c.id), "Model got these wrong", null, cvMap);
+  const rm = $("review-missed"); if (rm) rm.onclick = () => openIds(missedIds, `Missed ${pretty(target).toLowerCase()} clips, lowest score first`, null, cvMap);
+  const rf = $("review-false"); if (rf) rf.onclick = () => openIds(falseIds, "False alarms, highest score first", null, cvMap);
   const va = $("view-active"); if (va) va.onclick = () => { VIEWING = "active"; loadReport(); };
 }
 $("t-target").onchange = () => { VIEWING = "active"; loadReport(); };
