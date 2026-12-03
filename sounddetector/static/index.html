@@ -857,11 +857,16 @@ async function loadReport() {
       About ${rule.sounds_needed} labeled sounds (a week of listening) are needed; "Not a knock" in bulk in Browse is the fast way.</p>` : ""}
     ${rule.met === false ? `<p class="small" style="color:var(--bad)">Even the highest threshold misses the budget: label the high-scoring sounds below, or check they are labeled right.</p>` : ""}
     </div>
+    <div class="panel"><b>What the model got wrong</b>
+    <p class="small muted" style="margin-top:4px">In the fair test. Listen to these first: a wrong label is the usual cause, and each one you fix or confirm teaches the next training most.</p>
+    ${r.confusing.length ? `<div class="row" style="gap:8px">
+      <button class="btn" id="review-missed" ${missedIds.length ? "" : "disabled"}>Missed ${esc(pretty(target).toLowerCase())}: ${missedIds.length}</button>
+      <button class="btn" id="review-false" ${falseIds.length ? "" : "disabled"}>False alarms: ${falseIds.length}</button>
+      <span class="small muted">missed: lowest score first · false alarms: highest first</span></div>` : `<p class="small muted">The model got every clip right in the fair test.</p>`}
+    </div>
     <div class="panel"><b>What gets confused with "${esc(pretty(target))}"</b>
     <p class="small muted" style="margin-top:4px">Score each label's clips got. A high score on another label means it sounds like the target to the model: label more of it, and check those clips are labeled right.</p>
     <div style="overflow-x:auto"><table><thead><tr><th>Label</th><th class="num">Clips</th><th class="num">Mean score</th><th class="num">Max</th><th class="num">Above threshold</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
-    ${r.confusing.length ? `<p>${missedIds.length ? `<a id="review-missed">Review the ${missedIds.length} missed ${esc(pretty(target).toLowerCase())} clips</a>, lowest score first` : ""}${missedIds.length && falseIds.length ? " · " : ""}${falseIds.length ? `<a id="review-false">Review the ${falseIds.length} false alarms</a>` : ""}
-      <span class="small muted">(scores from the fair test; a wrong label is the usual cause)</span></p>` : `<p class="small muted">The model got every clip right in cross-validation.</p>`}
     </div>`;
   const cvMap = new Map(r.clip_scores.map((c) => [c.id, c.score]));
   $("t-report").querySelectorAll("[data-review]").forEach((a) => a.onclick = () => {
