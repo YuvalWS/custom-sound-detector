@@ -297,7 +297,10 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
             if best is None or key > best[0]:
                 best = (key, sustain, scores, c)
         _, sustain, oof, choice = best
-        maybe = budget_threshold(oof[~truth], epd, float(maybe_per_week), floor=MAYBE_FLOOR)
+        # Heads-ups on top of the alarms: a budget of its own below the alarm budget would put
+        # the "maybe" threshold above the alarm threshold, where it means nothing.
+        maybe = budget_threshold(oof[~truth], epd, float(false_alarms_per_week) + float(maybe_per_week),
+                                 floor=MAYBE_FLOOR)
         say("sustain: " + ", ".join(f"{o['sustain']:.1f}s finds {o['found']}, {o['false_alarms']} false"
                                     for o in sustain_options) + f"; using {sustain:.1f}s")
     else:

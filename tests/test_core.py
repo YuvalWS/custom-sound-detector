@@ -211,6 +211,8 @@ def test_training_on_quieter_copies(tmp_path):
     # The "maybe" threshold is never above the alarm threshold, and the model carries both.
     maybe = report["maybe"]
     assert maybe["threshold"] <= report["threshold"] and maybe["found"] >= report["cv"]["true_positives"]
+    # The "maybe" budget comes on top of the alarm budget, so it can't end up the stricter one.
+    assert maybe["rule"]["budget_per_week"] == report["threshold_rule"]["budget_per_week"] + 7.0
     model = load_targets(tmp_path, ["knock"], FakeYamNet.sha256)["knock"]
     assert model.maybe_threshold == maybe["threshold"]
     # Copies too quiet for the collection gate are not learned from.

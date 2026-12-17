@@ -966,7 +966,7 @@ const FIELDS = [
     ["training", "model", "Model", "select", "What learns knock vs. not a knock from YAMNet's view of each sound. Boosted trees: a few hundred small decision trees, each correcting the ones before; they found more knocks in the fair test. Logistic regression: one weighted sum, faster to train. Applies from the next training; the Models list shows which each model used.",
       [["boosted_trees", "Boosted trees"], ["logistic", "Logistic regression"]]],
     ["training", "false_alarms_per_week", "False alarms per week, at most", "number", "Training picks the threshold that finds the most sounds within this budget."],
-    ["training", "maybe_per_week", "“Maybe” alerts per week, at most", "number", "A second, lower threshold for a quiet heads-up about soft knocks, published to MQTT as maybe_threshold."],
+    ["training", "maybe_per_week", "“Maybe” alerts per week, at most", "number", "A second, lower threshold for a quiet heads-up about soft knocks, published to MQTT as maybe_threshold. Counted on top of the false alarms above."],
     ["training", "auto", "Retrain every week", "bool", "Once a week, if clips were labeled since the last training, train again. The new model replaces the active one only if it is better in the fair test; otherwise it waits in the Models list, with the reason. Needs the service running (not the UI alone)."],
     ["training", "auto_day", "Weekday", "select", null, [["sunday", "Sunday"], ["monday", "Monday"], ["tuesday", "Tuesday"], ["wednesday", "Wednesday"], ["thursday", "Thursday"], ["friday", "Friday"], ["saturday", "Saturday"]]],
     ["training", "auto_hour", "Hour (0–23)", "number", "Training takes minutes of CPU while the detector keeps listening: pick a quiet hour."],

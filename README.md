@@ -187,7 +187,7 @@ A good first dataset:
   the one that finds the most knocks within the false-alarm budget; the live detector then
   needs the score above the threshold for that long before it reports a knock.
 - **Soft knocks.** Training also picks a lower `maybe_threshold`
-  (`training.maybe_per_week`, 7 a week), for a quiet heads-up about knocks it is less sure
+  (`training.maybe_per_week`, 7 a week on top of the false alarms), for a quiet heads-up about knocks it is less sure
   of. Optionally, `training.quieter_copies_db: [-8, -16]` also learns from copies of every
   clip that much quieter, mixed with real background from your quietest `not_knock` clips:
   a soft knock is a loud one heard from further away. Copies too quiet to pass
@@ -298,8 +298,9 @@ still one message, sent when its last clip ends:
 The knock sensor (`ON`/`OFF`) never waits for this: it turns on at the first hit.
 
 - `threshold` is the alarm threshold training chose, within `training.false_alarms_per_week`.
-- `maybe_threshold` is a lower one, within `training.maybe_per_week` (7 by default): soft
-  or unusual knocks often land between the two. Use it for a quiet heads-up, not an alarm.
+- `maybe_threshold` is a lower one, within `training.maybe_per_week` (7 by default) more
+  false alarms a week on top of the alarm budget: soft or unusual knocks often land between
+  the two. Use it for a quiet heads-up, not an alarm.
   Both come with every message, so a retrain moves them without touching Home Assistant.
 - `audio` is relative to the web UI (`http://<host>:8080/`) and needs its login. Add
   `?format=ogg` for Ogg/Opus, which Telegram plays as a voice note.
