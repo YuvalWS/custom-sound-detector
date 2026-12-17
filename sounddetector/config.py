@@ -128,7 +128,8 @@ DEFAULTS: dict = {
         # alarms per week on the sounds you labeled, scaled to how many sounds a day it hears.
         "false_alarms_per_week": 1.0,
         # A second, looser threshold for a quiet "maybe a knock" heads-up, set the same way
-        # with this many false alarms a week. Published beside the score (maybe_threshold).
+        # with this many more false alarms a week on top of false_alarms_per_week. Published
+        # beside the score (maybe_threshold).
         "maybe_per_week": 7.0,
         # Also learn from copies of every clip this many dB quieter, over real background
         # noise, e.g. [-8, -16], so a soft knock sounds familiar. Off by default: on the
