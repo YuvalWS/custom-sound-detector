@@ -924,10 +924,179 @@ def test_boosted_trees_train_save_and_score(tmp_path):
     p = model.predict(np.zeros((3, 1024), dtype=np.float32))
     assert p.shape == (3,) and ((p >= 0) & (p <= 1)).all()
     # A logistic model trained after it is told apart in the Models list.
-    train(store, FakeYamNet(), "knock", tmp_path, model="logistic")
+    train(store, FakeYamNet(), "knock", tmp_path, model="logistic", activate="always")
     assert [m["model"] for m in list_models(tmp_path, "knock")] == ["logistic", "boosted_trees"]
     cfg = config.load(None)
     assert cfg["training"]["model"] == "boosted_trees"
     from sounddetector.train import options
 
     assert options(cfg)["model"] == "boosted_trees"
+
+
+def _summary(recall, met=True, fa=0.5, folds=5):
+    return {"cv": {"recall": recall}, "threshold_rule": {"met": met, "estimated_per_week": fa}, "folds": folds}
+
+
+def test_a_new_model_replaces_the_active_one_only_if_it_is_better():
+    from sounddetector.train import is_better
+
+    active = _summary(0.80)
+    assert is_better(_summary(0.85), active)[0]
+    assert not is_better(_summary(0.70), active)[0]
+    # A tie goes to the new model, which has seen more labels, unless it alarms more.
+    assert is_better(_summary(0.80), active)[0]
+    assert not is_better(_summary(0.80, fa=0.9), active)[0]
+    # Finding more knocks does not excuse a blown false-alarm budget; meeting one the active misses does.
+    ok, why = is_better(_summary(0.95, met=False), active)
+    assert not ok and "budget" in why
+    assert is_better(_summary(0.60), _summary(0.9, met=False))[0]
+    # A model that could not be tested (too few clips) never replaces a tested one.
+    assert not is_better(_summary(0.0, folds=1), active)[0]
+    # An active model with no numbers (trained before they were kept) cannot be defended.
+    assert is_better(_summary(0.1), {"cv": None})[0]
+
+
+def test_a_worse_model_waits_in_the_history_until_made_active(tmp_path):
+    from sounddetector.classifier import activate, list_models, model_path, model_report
+    from sounddetector.train import train
+
+    store = ClipStore(tmp_path)
+    _labeled_dataset(store)
+    first = train(store, FakeYamNet(), "knock", tmp_path)
+    assert first["activation"]["activated"]  # the first model has nothing to be compared with
+    # Pretend the active model did better in its own test than any retraining can.
+    path = model_path(tmp_path, "knock")
+    data = json.loads(path.read_text())
+    data["summary"]["cv"]["recall"] = 2.0
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+    report = train(store, FakeYamNet(), "knock", tmp_path)
+    assert not report["activation"]["activated"]
+    assert path.read_bytes() == before  # the detector keeps the model it had
+    models = list_models(tmp_path, "knock")
+    assert [m["active"] for m in models] == [True, False]
+    waiting = models[1]
+    assert waiting["kept_out"] and waiting["trained_at"] == report["trained_at"]
+    assert model_report(tmp_path, "knock", waiting["id"])["activation"]["activated"] is False
+    # "Make active" overrides the comparison, and the note about it goes away.
+    activate(tmp_path, "knock", waiting["id"], FakeYamNet.sha256)
+    assert model_report(tmp_path, "knock")["activation"]["activated"] is True
+    assert all(m["kept_out"] is None for m in list_models(tmp_path, "knock"))
+    assert json.loads(path.read_text())["trained_at"] == report["trained_at"]
+    # activate="always" is for when you know better.
+    data = json.loads(path.read_text())
+    data["summary"]["cv"]["recall"] = 2.0
+    path.write_text(json.dumps(data))
+    forced = train(store, FakeYamNet(), "knock", tmp_path, activate="always")
+    assert forced["activation"]["activated"]
+    assert json.loads(path.read_text())["trained_at"] == forced["trained_at"]
+    assert first["activation"]["reason"] == "the first model"
+
+
+def test_weekly_slot_and_what_was_labeled_since_the_last_training(tmp_path):
+    from datetime import datetime
+
+    from sounddetector import autotrain
+    from sounddetector.train import labeled_since_training, train
+
+    tz = datetime.now().astimezone().tzinfo
+    wed = datetime(2026, 12, 16, 15, 0, tzinfo=tz)  # a Wednesday
+    assert autotrain.last_slot(wed, "sunday", 3) == datetime(2026, 12, 13, 3, 0, tzinfo=tz)
+    assert autotrain.last_slot(wed, "wednesday", 3) == datetime(2026, 12, 16, 3, 0, tzinfo=tz)
+    assert autotrain.last_slot(wed, "wednesday", 20) == datetime(2026, 12, 9, 20, 0, tzinfo=tz)
+    assert autotrain.next_slot(wed, "sunday", 3) == datetime(2026, 12, 20, 3, 0, tzinfo=tz)
+    # Due when a slot has passed since the last check; a missed week is made up once, not repeated.
+    assert not autotrain.due(wed, datetime(2026, 12, 14, 9, 0, tzinfo=tz), "sunday", 3)
+    assert autotrain.due(wed, datetime(2026, 12, 12, 9, 0, tzinfo=tz), "sunday", 3)
+    assert autotrain.due(wed, datetime(2026, 11, 20, 9, 0, tzinfo=tz), "sunday", 3)
+
+    store = ClipStore(tmp_path)
+    _labeled_dataset(store)
+    assert labeled_since_training(store, tmp_path, "knock") is None  # never trained
+    train(store, FakeYamNet(), "knock", tmp_path)
+    assert labeled_since_training(store, tmp_path, "knock") == 0
+    new = store.save(noise(3), {"source": "door"}, enforce_rate=False)["id"]
+    assert labeled_since_training(store, tmp_path, "knock") == 0  # unlabeled sounds are not new labels
+    store.set_label(new, "unsure")
+    assert labeled_since_training(store, tmp_path, "knock") == 0  # nor is "unsure"
+    store.set_label(new, "not_knock")
+    assert labeled_since_training(store, tmp_path, "knock") == 1
+    first = next(m["id"] for m in store.all() if m["label"] == "knock")
+    store.set_label(first, "not_knock")  # a changed label counts too
+    assert labeled_since_training(store, tmp_path, "knock") == 2
+
+
+def test_weekly_training_runs_when_clips_were_labeled(tmp_path):
+    import time as _time
+    from datetime import datetime, timedelta
+
+    from sounddetector import autotrain
+    from sounddetector.train import train
+    from sounddetector.web import Server
+
+    cfg = config.load(None)
+    cfg["data_dir"] = str(tmp_path)
+    cfg["training"].update({"auto": True, "auto_day": "sunday", "auto_hour": 3, "model": "logistic"})
+    store = ClipStore(tmp_path)
+    _labeled_dataset(store)
+    train(store, FakeYamNet(), "knock", tmp_path)
+    server = Server(cfg, store)
+    server._yamnet = FakeYamNet()
+
+    def wait():
+        for _ in range(600):
+            if not server.jobs.running:
+                return
+            _time.sleep(0.1)
+        raise AssertionError("training did not finish")
+
+    tz = datetime.now().astimezone().tzinfo
+    sat = datetime(2026, 12, 19, 12, 0, tzinfo=tz)
+    assert not server.auto_tick(sat)  # switched on: the first check is the next slot
+    assert "last_check" in autotrain.read_state(tmp_path)
+    assert not server.auto_tick(sat + timedelta(hours=1))
+    sunday = datetime(2026, 12, 20, 3, 30, tzinfo=tz)
+    assert not server.auto_tick(sunday)  # a slot passed, but nothing was labeled
+    assert "nothing to do" in autotrain.read_state(tmp_path)["last_run"]["outcome"]
+    assert not server.auto_tick(sunday + timedelta(minutes=10))  # the week's check is done
+    store.set_label(store.save(noise(3), {"source": "door"}, enforce_rate=False)["id"], "not_knock")
+    next_sunday = sunday + timedelta(days=7)
+    assert server.auto_tick(next_sunday)
+    wait()
+    outcome = autotrain.read_state(tmp_path)["last_run"]["outcome"]
+    assert outcome.startswith("knock: ") and ("active" in outcome)
+    assert server.auto_status()["enabled"] and server.auto_status()["last_run"]["outcome"] == outcome
+    # Off means off.
+    cfg["training"]["auto"] = False
+    assert not server.auto_tick(next_sunday + timedelta(days=7))
+
+
+def test_auto_settings_are_validated(tmp_path):
+    conf = tmp_path / "config.yaml"
+    conf.write_text(f"data_dir: {tmp_path}\n")
+    cfg = config.load(conf)
+    assert cfg["training"]["auto"] is False  # off until switched on
+    config.save_settings(cfg, {"training": {"auto": True, "auto_day": "Friday", "auto_hour": 4}})
+    saved = config.load(conf)["training"]
+    assert (saved["auto"], saved["auto_day"], saved["auto_hour"]) == (True, "friday", 4)
+    with pytest.raises(ValueError):
+        config.save_settings(cfg, {"training": {"auto_day": "someday"}})
+    with pytest.raises(ValueError):
+        config.save_settings(cfg, {"training": {"auto_hour": 24}})
+
+
+def test_one_clip_scored_by_every_model(tmp_path):
+    from sounddetector.train import score_with_every_model, train
+
+    store = ClipStore(tmp_path)
+    _labeled_dataset(store)
+    train(store, FakeYamNet(), "knock", tmp_path)
+    fresh = store.save(knock(knock(noise(3), 1.0), 1.4), {"source": "door"}, enforce_rate=False)["id"]
+    train(store, FakeYamNet(), "knock", tmp_path, activate="always")
+    rows = score_with_every_model(store, FakeYamNet(), tmp_path, "knock", fresh)
+    assert [r["active"] for r in rows] == [True, False]  # the active model, then the one it replaced
+    assert all(0 <= r["score"] <= 1 and r["verdict"] in ("alarm", "maybe", "no") for r in rows)
+    assert [r["trained_on"] for r in rows] == [None, None]  # neither saw a clip that was never labeled
+    seen = next(m["id"] for m in store.all() if m["label"] == "knock")
+    assert [r["trained_on"] for r in score_with_every_model(store, FakeYamNet(), tmp_path, "knock", seen)] == [
+        "knock", "knock"]

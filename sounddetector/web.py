@@ -12,13 +12,14 @@ import tempfile
 import threading
 import time
 import traceback
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 
-from . import SAMPLE_RATE, __version__
+from . import SAMPLE_RATE, __version__, autotrain
 from .apikeys import SCOPES, ApiKeys, allowed
 from .audio import decode_file
 from .config import KNOCK, NOT_KNOCK, UNSURE, valid_label
@@ -129,6 +130,7 @@ class Server:
             "targets": self.cfg["detection"]["targets"],
             "reports": reports,
             "job": self.jobs.state(),
+            "auto_train": self.auto_status(),
         }
 
     # ---- software update -----------------------------------------------------------------
@@ -420,6 +422,24 @@ class Server:
         rescore(self.store, yam, models, progress=say, suggester=Suggester.load(self.cfg["data_dir"], yam.sha256),
                 ids=ids)
 
+    def _train_target(self, say, target: str, rescore_scope: str) -> dict:
+        """Train one target (and the label suggestions), rescore, reload the detector's models."""
+        from .suggest import train_suggester
+        from .train import options, train
+
+        with self._yamnet_lock:
+            yam = self.yamnet()
+            report = train(self.store, yam, target, self.cfg["data_dir"], progress=say, **options(self.cfg))
+            say("training the label suggestions")
+            train_suggester(self.store, yam, self.cfg["data_dir"], C=float(self.cfg["training"]["C"]),
+                            progress=say)
+            self._rescore(yam, say, rescore_scope, target)
+        if self.app:
+            self.app.reload_models(force=True)
+        if target not in self.cfg["detection"]["targets"]:
+            say(f"note: '{target}' is not in detection.targets, so it is not published to MQTT")
+        return report
+
     def start_training(self, target: str, rescore_scope: str = "recent") -> bool:
         from .train import RESCORE_SCOPES
 
@@ -427,24 +447,77 @@ class Server:
             raise ValueError("invalid target")
         if rescore_scope not in RESCORE_SCOPES:
             raise ValueError(f"rescore: one of {', '.join(RESCORE_SCOPES)}")
+        return self.jobs.start(f"train {target}", lambda say: self._train_target(say, target, rescore_scope))
+
+    # ---- weekly automatic training ---------------------------------------------------------
+    def auto_status(self) -> dict:
+        t = self.cfg["training"]
+        state = autotrain.read_state(self.cfg["data_dir"])
+        out = {"enabled": bool(t["auto"]), "day": t["auto_day"], "hour": int(t["auto_hour"]),
+               "last_run": state.get("last_run")}
+        if t["auto"]:
+            now = datetime.now().astimezone()
+            out["next"] = autotrain.next_slot(now, t["auto_day"], int(t["auto_hour"])).isoformat()
+        return out
+
+    def auto_tick(self, now: datetime | None = None) -> bool:
+        """Start this week's automatic training if one is due and a target has new labels."""
+        from .train import NotEnoughData, labeled_since_training
+
+        t, data_dir = self.cfg["training"], self.cfg["data_dir"]
+        if not t["auto"]:
+            return False
+        now = now or datetime.now().astimezone()
+        state = autotrain.read_state(data_dir)
+        if "last_check" not in state:  # switched on just now: the first check is at the next slot
+            autotrain.update_state(data_dir, last_check=now.isoformat())
+            return False
+        if not autotrain.due(now, datetime.fromisoformat(state["last_check"]), t["auto_day"], int(t["auto_hour"])):
+            return False
+        changed = {}
+        for target in self.cfg["detection"]["targets"]:
+            n = labeled_since_training(self.store, data_dir, target)
+            if n is None:  # never trained
+                n = sum(1 for m in self.store.all() if m.get("label") and m["label"] != UNSURE)
+            if n:
+                changed[target] = n
+        if not changed:
+            autotrain.update_state(data_dir, last_check=now.isoformat(), last_run={
+                "at": now.isoformat(), "outcome": "no clips were labeled since the last training: nothing to do"})
+            return False
 
         def job(say):
-            from .suggest import train_suggester
-            from .train import options, train
+            results = []
+            for target, n in changed.items():
+                say(f"{n} labeled clip(s) are new since the last {target} training: retraining")
+                try:
+                    report = self._train_target(say, target, "recent")
+                    act = report["activation"]
+                    results.append(f"{target}: " + ("the new model is active" if act["activated"]
+                                                    else "the active model stays") + f" ({act['reason']})")
+                except NotEnoughData as exc:
+                    results.append(f"{target}: {exc}")
+                except Exception as exc:
+                    log.exception("automatic training of %s", target)
+                    results.append(f"{target}: failed: {exc}")
+            autotrain.update_state(data_dir, last_run={"at": now.isoformat(), "outcome": "; ".join(results)})
 
-            with self._yamnet_lock:
-                yam = self.yamnet()
-                train(self.store, yam, target, self.cfg["data_dir"], progress=say, **options(self.cfg))
-                say("training the label suggestions")
-                train_suggester(self.store, yam, self.cfg["data_dir"], C=float(self.cfg["training"]["C"]),
-                                progress=say)
-                self._rescore(yam, say, rescore_scope, target)
-            if self.app:
-                self.app.reload_models(force=True)
-            if target not in self.cfg["detection"]["targets"]:
-                say(f"note: '{target}' is not in detection.targets, so it is not published to MQTT")
+        if not self.jobs.start("auto-train", job):
+            return False  # busy with another job: try again at the next tick
+        autotrain.update_state(data_dir, last_check=now.isoformat())
+        return True
 
-        return self.jobs.start(f"train {target}", job)
+    def start_auto_training(self) -> None:
+        """Check every few minutes whether this week's automatic training is due."""
+        def loop():
+            while True:
+                try:
+                    self.auto_tick()
+                except Exception:
+                    log.exception("automatic training check")
+                time.sleep(600)
+
+        threading.Thread(target=loop, daemon=True, name="auto-train").start()
 
     def list_models(self, target: str) -> dict:
         from .classifier import list_models

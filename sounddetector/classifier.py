@@ -95,13 +95,55 @@ def archive_current(data_dir, target: str) -> str | None:
     return model_id
 
 
+def archive_candidate(data_dir, model: TargetModel, report: dict) -> str:
+    """Keep a freshly trained model that was not made active, in the history with its report.
+
+    It is listed like any previous model, and "Make active" switches to it.
+    """
+    history = history_dir(data_dir)
+    history.mkdir(parents=True, exist_ok=True)
+    base = model_id = f"{model.target}-{datetime.now():%Y%m%d-%H%M%S}"
+    n = 1
+    while (history / f"{model_id}.json").exists():
+        model_id, n = f"{base}-{n}", n + 1
+    model.save(history / f"{model_id}.json")
+    (history / f"{model_id}.report.json").write_text(json.dumps(report, indent=1))
+    return model_id
+
+
+def active_data(data_dir, target: str) -> dict | None:
+    """The active model's file content (without loading its classifier), or None."""
+    return _read(model_path(data_dir, target))
+
+
+def last_training_set(data_dir, target: str) -> dict[str, tuple] | None:
+    """What the most recent training of `target` learned from, whether or not it became active:
+    {clip id: (label, span or None)}. None when the target was never trained."""
+    files = [model_path(data_dir, target)]
+    history = history_dir(data_dir)
+    if history.exists():
+        files += [p for p in history.glob(f"{target}-*.json") if not p.name.endswith(".report.json")]
+    newest = None
+    for p in files:
+        data = _read(p)
+        if data and data.get("target") == target and (newest is None or
+                                                       data.get("trained_at", "") > newest.get("trained_at", "")):
+            newest = data
+    if newest is None:
+        return None
+    return {row[0]: (row[1], tuple(row[2]) if len(row) > 2 else None) for row in newest.get("training_set", [])}
+
+
 def _summary(data: dict, report: dict | None) -> dict:
     s = data.get("summary") or {}
+    activation = (report or {}).get("activation") or {}
     out = {"trained_at": data.get("trained_at"), "threshold": data.get("threshold"),
            "maybe_threshold": data.get("maybe_threshold"), "sustain": data.get("sustain", 0.0),
            "clips": s.get("clips"), "positive_clips": s.get("positive_clips"), "cv": s.get("cv"),
            "has_report": report is not None, "yamnet_sha256": data.get("yamnet_sha256", ""),
-           "model": data.get("kind", "logistic")}
+           "model": data.get("kind", "logistic"),
+           # Why a model trained by itself did not become active (None: it did, or it is older than the rule).
+           "kept_out": None if activation.get("activated", True) else activation.get("reason")}
     rule = (report or {}).get("threshold_rule") or s.get("threshold_rule") or {}
     out["false_alarms_per_week"] = rule.get("estimated_per_week")
     return out
@@ -140,6 +182,14 @@ def model_report(data_dir, target: str, model_id: str = "active") -> dict | None
     return _read(history_dir(data_dir) / f"{model_id}.report.json")
 
 
+def load_model(data_dir, target: str, model_id: str = "active") -> TargetModel:
+    """The active model ("active") or one from the history, loaded without activating it."""
+    if model_id == "active":
+        return TargetModel.load(model_path(data_dir, target))
+    _check_id(model_id)
+    return TargetModel.load(history_dir(data_dir) / f"{model_id}.json")
+
+
 def activate(data_dir, target: str, model_id: str, yamnet_sha256: str) -> str | None:
     """Make a previous model the active one; the active one goes to the history (its id is returned)."""
     _check_id(model_id)
@@ -155,6 +205,10 @@ def activate(data_dir, target: str, model_id: str, yamnet_sha256: str) -> str | 
     if rep.exists():
         report_path(data_dir, target).parent.mkdir(parents=True, exist_ok=True)
         rep.replace(report_path(data_dir, target))
+        report = _read(report_path(data_dir, target))
+        if report is not None and "activation" in report:  # no longer "kept out": it was chosen
+            report["activation"] = {"activated": True, "reason": "made active by hand"}
+            report_path(data_dir, target).write_text(json.dumps(report, indent=1))
     # A new modification time, so a running detector reloads it.
     model_path(data_dir, target).touch()
     return archived

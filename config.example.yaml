@@ -46,3 +46,8 @@ detection:
 training:
   # Training picks the threshold that finds the most sounds within this budget.
   false_alarms_per_week: 1
+  # Retrain once a week, if clips were labeled since the last training. The new model replaces
+  # the active one only if it is better. Also switchable in the web UI (Settings > Training).
+  # auto: true
+  # auto_day: sunday
+  # auto_hour: 3
