@@ -25,7 +25,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .classifier import TargetModel, archive_current, model_path
+from .classifier import (
+    TargetModel,
+    active_data,
+    archive_candidate,
+    archive_current,
+    last_training_set,
+    model_path,
+)
 from .config import NOT_KNOCK, UNSURE
 from .features import SUSTAIN_OPTIONS, audible, clip_features, quieter_copies, sustained_score, training_windows
 from .store import ClipStore
@@ -67,6 +74,48 @@ def _predict(params, X):
     mean, scale, coef, b = params
     z = ((X - mean) / scale) @ coef + b
     return 1.0 / (1.0 + np.exp(-np.clip(z, -50, 50)))
+
+
+def is_better(candidate: dict, active: dict) -> tuple[bool, str]:
+    """Whether a freshly trained model should replace the active one, and why (or why not).
+
+    Both are judged by their own fair test (cross-validation on the clips each was trained
+    with), at the false-alarm budget each chose its threshold for. The new one has seen more
+    labels, and is usually measured on harder clips, so a tie goes to it; any fewer knocks
+    found, or a budget it cannot meet, keeps the active model.
+
+    `candidate` is the training report, `active` the active model file's "summary".
+    """
+    c_cv, a_cv = candidate.get("cv") or {}, active.get("cv") or {}
+    c_rule, a_rule = candidate.get("threshold_rule") or {}, active.get("threshold_rule") or {}
+    if "recall" not in a_cv:
+        return True, "the active model has no fair-test numbers to compare with"
+    if candidate.get("folds", 2) < 2 or "recall" not in c_cv:
+        return False, "too few labeled clips to test the new model"
+    c_found, a_found = round(c_cv["recall"] * 100), round(a_cv["recall"] * 100)
+    numbers = f"finds {c_found}% of knocks, the active one {a_found}%"
+    if a_rule.get("met", True) and not c_rule.get("met", True):
+        return False, f"it cannot meet the false-alarm budget ({numbers})"
+    if c_rule.get("met", True) and not a_rule.get("met", True):
+        return True, f"it meets the false-alarm budget and the active one does not ({numbers})"
+    if round(c_cv["recall"], 3) != round(a_cv["recall"], 3):
+        better = c_cv["recall"] > a_cv["recall"]
+        return better, f"{'better' if better else 'worse'}: {numbers}"
+    c_fa, a_fa = c_rule.get("estimated_per_week"), a_rule.get("estimated_per_week")
+    if c_fa is not None and a_fa is not None and c_fa > a_fa:
+        return False, f"as many knocks found ({c_found}%) but more false alarms a week ({c_fa} against {a_fa})"
+    return True, f"as good as the active one ({c_found}% found), and it has seen more labels"
+
+
+def labeled_since_training(store: ClipStore, data_dir, target: str) -> int | None:
+    """How many labeled clips are new or relabeled or re-marked since the last training of
+    `target` (active or not); None if it was never trained."""
+    learned = last_training_set(data_dir, target)
+    if learned is None:
+        return None
+    return sum(1 for m in store.all()
+               if m.get("label") and m["label"] != UNSURE
+               and learned.get(m["id"]) != (m["label"], tuple(m["span"]) if m.get("span") else None))
 
 
 def _events_per_day(store: ClipStore) -> float | None:
@@ -156,8 +205,14 @@ def options(cfg: dict) -> dict:
 
 def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_pos: int = 5,
           min_neg: int = 10, false_alarms_per_week: float = 1.0, maybe_per_week: float = 7.0,
-          quieter_db=(), min_dbfs: float | None = None, progress=None, model: str = "logistic") -> dict:
-    """Train, save <data_dir>/models/<target>.json and return the report (also saved)."""
+          quieter_db=(), min_dbfs: float | None = None, progress=None, model: str = "logistic",
+          activate: str = "if_better") -> dict:
+    """Train a model and return the report (report["activation"] says what became of the model).
+
+    With activate="if_better" the new model becomes the active one, <data_dir>/models/<target>.json,
+    only if is_better() says so; otherwise it is kept in the history, and "Make active" can still
+    switch to it. activate="always" skips the comparison.
+    """
     from sklearn.model_selection import StratifiedGroupKFold
 
     say = progress or (lambda msg: log.info(msg))
@@ -316,27 +371,63 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
         "yamnet_sha256": yamnet.sha256,
         "C": C,
         "summary": {k: report[k] for k in ("clips", "positive_clips", "negative_clips", "cv", "sustain",
-                                           "threshold_rule", "model")},
+                                           "threshold_rule", "model", "folds")},
         # Which recordings, with the label each had then: a model stays traceable after a
         # label changes or a clip is deleted.
         "training_set": [[m["id"], m["label"], *([m["span"]] if m.get("span") else [])] for m in used],
     }
-    model = TargetModel(data)
+    trained = TargetModel(data)
     path = model_path(data_dir, target)
     report_path = Path(data_dir) / "reports" / f"{target}.json"
-    archive_current(data_dir, target)  # keep the previous model, and the report that came with it
-    model.save(path)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, indent=1))
+    current = active_data(data_dir, target)
+    if activate == "always" or current is None:
+        become, why = True, "the first model" if current is None else "activation was forced"
+    elif current.get("yamnet_sha256") and current["yamnet_sha256"] != yamnet.sha256:
+        become, why = True, "the active model was trained on a different YAMNet file"
+    else:
+        become, why = is_better(report, current.get("summary") or {})
+    report["activation"] = {"activated": become, "reason": why}
+    if become:
+        archive_current(data_dir, target)  # keep the previous model, and the report that came with it
+        trained.save(path)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=1))
+        saved = f"saved {path}"
+    else:
+        saved = f"new model kept as {archive_candidate(data_dir, trained, report)}"
     rule = choice["rule"]
     fa = f"about {rule['estimated_per_week']} false alarms a week" if "estimated_per_week" in rule else \
         "false alarm rate unknown until a full day of listening is counted"
-    say(f"saved {path}: threshold {threshold} held for {sustain:.1f}s, finds {round(100 * report['cv']['recall'])}% of "
+    say(f"{saved}: threshold {threshold} held for {sustain:.1f}s, finds {round(100 * report['cv']['recall'])}% of "
         f"{target} clips, {fa}")
+    say(("the new model is now active: " if become else "the active model stays, the new one is NOT used: ") + why)
     mrule = maybe["rule"]
     say(f"maybe threshold {maybe_threshold}: finds {maybe_found} of {int(truth.sum())}, {maybe_false} labeled sounds "
         f"above it" + (f", about {mrule['estimated_per_week']} a week" if "estimated_per_week" in mrule else ""))
     return report
+
+
+def score_with_every_model(store: ClipStore, yamnet, data_dir, target: str, clip_id: str) -> list[dict]:
+    """What the active model and each previous one make of one clip, newest first.
+
+    "trained_on" is the label a model learned this clip with, or None if it never saw it (the
+    only case where its score says how it would have done on a new sound).
+    """
+    from .classifier import list_models, load_model
+
+    feats = clip_features(store, yamnet, clip_id)
+    emb = feats["emb"].astype(np.float32)
+    out = []
+    for row in list_models(data_dir, target):
+        model = load_model(data_dir, target, row["id"])
+        score = sustained_score(model.predict(emb), feats["starts"], model.sustain)
+        out.append({"id": row["id"], "active": row["active"], "trained_at": model.trained_at,
+                    "kind": model.kind, "score": round(float(score), 3), "threshold": model.threshold,
+                    "maybe_threshold": model.maybe_threshold,
+                    "verdict": "alarm" if score >= model.threshold else
+                    "maybe" if score >= model.maybe_threshold else "no",
+                    "trained_on": next((r[1] for r in model.data.get("training_set", []) if r[0] == clip_id), None)})
+    return out
 
 
 RESCORE_SCOPES = ("recent", "all", "none")

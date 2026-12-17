@@ -138,7 +138,7 @@ a { color: var(--accent); cursor: pointer; }
       </select>
       <span class="small muted" id="queue-count"></span>
       <span class="spacer"></span>
-      <label class="small row" style="gap:6px"><input type="checkbox" id="autoplay" checked> Autoplay</label>
+      <label class="small row" style="gap:6px"><input type="checkbox" id="autoplay" checked> Autoplay <span class="muted">(the marked part)</span></label>
     </div>
   </div>
 
@@ -240,9 +240,11 @@ a { color: var(--accent); cursor: pointer; }
       </select>
     </div>
     <p class="small muted">Training uses every labeled clip: the chosen label against all the others. It takes seconds to
-      a few minutes, and a running detector switches to the new model straight away. Rescoring updates the clips' knock
+      a few minutes. If the new model is at least as good as the active one in the fair test, a running detector switches to it
+      straight away; if it is worse, the active model stays and the new one waits in "Models" below. Rescoring updates the clips' knock
       scores and suggested labels in Label and Browse; older unlabeled clips keep the scores of the model they were last
-      scored with. The previous model is kept: see "Models" below.</p>
+      scored with. A replaced model is kept in "Models" too.</p>
+    <p class="small muted" id="t-auto"></p>
     <pre class="log hidden" id="t-log"></pre>
   </div>
   <div id="t-models"></div>
@@ -492,7 +494,7 @@ async function showClip() {
     if (state.audioUrl) URL.revokeObjectURL(state.audioUrl);
     state.audioUrl = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
     audio.src = state.audioUrl;
-    if ($("autoplay").checked) audio.play().catch(() => {});
+    if ($("autoplay").checked) autoplay(clip);
   } catch (e) { toast(e.message); }
   const next = state.queue[state.i + 1]; if (next) loadAudio(next.id).catch(() => {});
 }
@@ -629,6 +631,13 @@ $("spec-wrap").addEventListener("pointerup", (e) => {
 });
 $("spec-wrap").addEventListener("pointercancel", () => { markStart = null; drawMark(); });
 $("clear-mark").onclick = () => saveSpan(null);
+// Autoplay plays the marked part (the clip's own mark, else the model's suggestion): the sound the label is
+// about, not the seconds around it. A clip with no mark plays whole.
+function autoplay(clip) {
+  if (!(clip.span || suggestedSpan(clip))) { audio.play().catch(() => {}); return; }
+  const go = () => { if (state.current === clip) playMarked(); };
+  if (audio.readyState >= 1) go(); else audio.addEventListener("loadedmetadata", go, { once: true });
+}
 function playMarked() {
   const sp = state.current?.span || suggestedSpan(state.current); if (!sp || !audio.duration) return;
   audio.currentTime = sp[0]; audio.play().catch(() => {});
@@ -802,7 +811,7 @@ async function loadModels() {
   const rows = ms.map((m) => {
     const cv = m.cv || {};
     return `<tr class="${m.id === VIEWING ? "sel" : ""}">
-      <td>${esc(fmtTime(m.trained_at))}${m.active ? ` <b class="small" style="color:var(--good)">active</b>` : ""}</td>
+      <td>${esc(fmtTime(m.trained_at))}${m.active ? ` <b class="small" style="color:var(--good)">active</b>` : ""}${m.kept_out ? `<div class="small" style="color:var(--warn)">trained, not activated: ${esc(m.kept_out)}</div>` : ""}</td>
       <td class="small">${esc(MODEL_NAMES[m.model] || "Logistic regression")}</td>
       <td class="num">${m.clips ?? "?"}</td><td class="num">${m.positive_clips ?? "?"}</td>
       <td class="num">${cv.recall !== undefined ? `${Math.round(cv.recall * 100)}%` : "?"}${cv.true_positives !== undefined ? ` <span class="muted small">${cv.true_positives}/${m.positive_clips}</span>` : ""}</td>
@@ -814,7 +823,8 @@ async function loadModels() {
   }).join("");
   $("t-models").innerHTML = `<div class="panel"><b>Models</b>
     <p class="small muted" style="margin-top:4px">Every model trained, newest first. Each was tested on the labels you had when it was trained,
-      so a later model is usually measured on more, and harder, clips. Making an older model active keeps the current one here, and rescores clips as chosen above.</p>
+      so a later model is usually measured on more, and harder, clips. A new model becomes active only if it finds at least as many knocks as the active one
+      within the false-alarm budget; one that does not waits here, and "Make active" overrides that. Making another model active keeps the current one here, and rescores clips as chosen above.</p>
     <div style="overflow-x:auto"><table><thead><tr><th>Trained</th><th>Model</th><th class="num">Clips</th><th class="num">${esc(pretty(target))}</th>
       <th class="num">Found</th><th class="num">False alarms</th><th class="num">Threshold</th><th class="num">Maybe</th><th></th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>`;
@@ -885,9 +895,17 @@ $("t-rescore").onchange = () => { try { localStorage.setItem("rescore", $("t-res
 $("t-start").onclick = async () => {
   try { await post("/api/train", { target: $("t-target").value, rescore: $("t-rescore").value }); VIEWING = "active"; pollJob(); } catch (e) { toast(e.message); }
 };
+function autoText(a) {
+  if (!a) return "";
+  if (!a.enabled) return "Weekly training is off (Settings → Training).";
+  const next = a.next ? `, next ${fmtTime(a.next)}` : "";
+  const last = a.last_run ? ` Last check ${fmtTime(a.last_run.at)}: ${a.last_run.outcome}.` : "";
+  return `Weekly training is on: ${a.day[0].toUpperCase() + a.day.slice(1)}s at ${String(a.hour).padStart(2, "0")}:00${next}, when clips were labeled since the last training.${last}`;
+}
 async function pollJob() {
   await refreshStatus();
   const job = STATUS.job;
+  $("t-auto").textContent = autoText(STATUS.auto_train);
   $("t-log").classList.toggle("hidden", !job.log.length);
   $("t-log").textContent = job.log.join("\n"); $("t-log").scrollTop = 1e9;
   $("t-start").disabled = !!job.running;
@@ -949,6 +967,9 @@ const FIELDS = [
       [["boosted_trees", "Boosted trees"], ["logistic", "Logistic regression"]]],
     ["training", "false_alarms_per_week", "False alarms per week, at most", "number", "Training picks the threshold that finds the most sounds within this budget."],
     ["training", "maybe_per_week", "“Maybe” alerts per week, at most", "number", "A second, lower threshold for a quiet heads-up about soft knocks, published to MQTT as maybe_threshold."],
+    ["training", "auto", "Retrain every week", "bool", "Once a week, if clips were labeled since the last training, train again. The new model replaces the active one only if it is better in the fair test; otherwise it waits in the Models list, with the reason. Needs the service running (not the UI alone)."],
+    ["training", "auto_day", "Weekday", "select", null, [["sunday", "Sunday"], ["monday", "Monday"], ["tuesday", "Tuesday"], ["wednesday", "Wednesday"], ["thursday", "Thursday"], ["friday", "Friday"], ["saturday", "Saturday"]]],
+    ["training", "auto_hour", "Hour (0–23)", "number", "Training takes minutes of CPU while the detector keeps listening: pick a quiet hour."],
   ]],
   ["Web UI", [
     ["web", "password", "New password for this page", "secret", "User admin. A browser stays signed in for 90 days after the password is entered (renewed on each visit); changing the password signs every browser out."],

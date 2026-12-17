@@ -134,6 +134,11 @@ DEFAULTS: dict = {
         # noise, e.g. [-8, -16], so a soft knock sounds familiar. Off by default: on the
         # first real dataset it raised soft knocks and footsteps alike, and found no more.
         "quieter_copies_db": [],
+        # Retrain by itself once a week, if clips were labeled since the last training. The new
+        # model only replaces the active one if it is better (see train.is_better).
+        "auto": False,
+        "auto_day": "sunday",
+        "auto_hour": 3,
     },
     "categories": DEFAULT_CATEGORIES,
 }
@@ -159,7 +164,7 @@ EDITABLE = {
     "mqtt": ["enabled", "host", "port", "username", "password"],
     "collection": ["mode", "enabled", "debug_min_score", "min_dbfs", "trigger_db", "max_clips_per_hour", "max_disk_mb"],
     "detection": ["targets", "off_delay", "min_hits", "thresholds"],
-    "training": ["model", "false_alarms_per_week", "maybe_per_week"],
+    "training": ["model", "false_alarms_per_week", "maybe_per_week", "auto", "auto_day", "auto_hour"],
     "web": ["password"],
 }
 SECRETS = {("source", "password"), ("mqtt", "password"), ("web", "password")}
@@ -192,6 +197,7 @@ def load(path: str | os.PathLike | None, with_settings: bool = True) -> dict:
 
 
 COLLECTION_MODES = ("all", "debug", "off")
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 def collection_mode(cfg: dict) -> str:
@@ -287,6 +293,12 @@ def save_settings(cfg: dict, changes: dict) -> dict:
                 raise ValueError(f"collection.mode: one of {', '.join(COLLECTION_MODES)}")
             if (section, key) == ("training", "model") and value not in ("boosted_trees", "logistic"):
                 raise ValueError("training.model: boosted_trees or logistic")
+            if (section, key) == ("training", "auto_day"):
+                value = str(value).lower()
+                if value not in WEEKDAYS:
+                    raise ValueError(f"training.auto_day: one of {', '.join(WEEKDAYS)}")
+            if (section, key) == ("training", "auto_hour") and not 0 <= value <= 23:
+                raise ValueError("training.auto_hour: 0 to 23")
             if (section, key) == ("collection", "debug_min_score") and not 0 <= value <= 1:
                 raise ValueError("collection.debug_min_score: between 0 and 1")
             current.setdefault(section, {})[key] = value

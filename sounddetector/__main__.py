@@ -28,9 +28,10 @@ def cmd_run(cfg, args):
     from .web import Server
 
     app = App(cfg)
+    server = Server(cfg, app.store, app)
     if cfg["web"]["enabled"]:
-        httpd = Server(cfg, app.store, app).serve()
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve().serve_forever, daemon=True).start()
+    server.start_auto_training()
 
     def bye(*_):
         app.stop()
@@ -56,7 +57,11 @@ def cmd_train(cfg, args):
 
     yam = YamNet(cfg["yamnet_model"])
     store = _store(cfg)
-    report = train(store, yam, args.target, cfg["data_dir"], **options(cfg))
+    report = train(store, yam, args.target, cfg["data_dir"], **options(cfg),
+                   activate="always" if args.always else "if_better")
+    act = report["activation"]
+    print(("\nThe new model is active: " if act["activated"] else "\nThe active model stays; the new one is kept in "
+           "the Models list, and is NOT used: ") + act["reason"])
     print(f"\n{'label':<16}{'clips':>6}{'mean':>7}{'max':>7}{'above':>7}")
     for row in report["categories"]:
         print(f"{row['label']:<16}{row['clips']:>6}{row['mean_score']:>7.2f}{row['max_score']:>7.2f}"
@@ -70,6 +75,24 @@ def cmd_train(cfg, args):
     rescore(store, yam, load_targets(cfg["data_dir"], targets, yam.sha256),
             suggester=Suggester.load(cfg["data_dir"], yam.sha256))
     print("\nA running service picks the new model up within 10 seconds.")
+
+
+def cmd_score(cfg, args):
+    """Score one clip with the active model and every previous one: would an older model have caught it?"""
+    from .train import score_with_every_model
+    from .yamnet import YamNet
+
+    store = _store(cfg)
+    meta = store.get(args.clip)
+    rows = score_with_every_model(store, YamNet(cfg["yamnet_model"]), cfg["data_dir"], args.target, args.clip)
+    print(f"clip {args.clip}: label {meta.get('label') or 'none'}, {meta['duration']} s, "
+          f"peak {meta.get('peak_dbfs')} dBFS\n")
+    print(f"{'model':<24}{'trained':<21}{'score':>7}{'alarm at':>10}{'maybe at':>10}  verdict")
+    for r in rows:
+        name = "active" if r["active"] else r["id"].removeprefix(f"{args.target}-")
+        note = f"trained on this clip as {r['trained_on']}: not a fair test" if r["trained_on"] else "never saw it"
+        print(f"{name:<24}{r['trained_at'][:19]:<21}{r['score']:>7.3f}{r['threshold']:>10.2f}"
+              f"{r['maybe_threshold']:>10.2f}  {r['verdict'].upper():<6} ({note})")
 
 
 def cmd_import(cfg, args):
@@ -129,6 +152,10 @@ def main(argv=None):
     sub.add_parser("ui", help="serve the labeling UI only")
     t = sub.add_parser("train", help="train a model for one label")
     t.add_argument("--target", default=config_mod.KNOCK)
+    t.add_argument("--always", action="store_true", help="activate the new model even if it is not better")
+    sc = sub.add_parser("score", help="score one clip with the active model and every previous one")
+    sc.add_argument("clip", help="clip id, e.g. front_door_audio-20261217-122902-305")
+    sc.add_argument("--target", default=config_mod.KNOCK)
     i = sub.add_parser("import", help="import audio/video files as clips")
     i.add_argument("files", nargs="+")
     i.add_argument("--label", default=None)
@@ -145,7 +172,7 @@ def main(argv=None):
     path = args.config if os.path.exists(args.config) or args.config != DEFAULT_CONFIG else None
     cfg = config_mod.load(path)
     cfg["_config_path"] = path
-    {"run": cmd_run, "ui": cmd_ui, "train": cmd_train, "import": cmd_import, "check": cmd_check,
+    {"run": cmd_run, "ui": cmd_ui, "train": cmd_train, "score": cmd_score, "import": cmd_import, "check": cmd_check,
      "download-model": cmd_download_model}[args.cmd](cfg, args)
 
 

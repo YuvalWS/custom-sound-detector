@@ -160,6 +160,8 @@ Open `http://<container-ip>:8080`. The **Label** tab plays one clip at a time:
 | `Z` | undo |
 | `Del` | delete the clip |
 
+Autoplay plays the marked part of a clip (the mark you drew, else the model's suggested one),
+not the seconds around it; a clip with no mark plays whole. `Space` always plays the whole clip.
 On a phone the same buttons are big enough to tap. **Browse** lists clips with filters and
 bulk labeling ("label these 200 clips as not a knock"). **Import** takes recordings you
 already have, such as a Frigate clip of someone knocking, and splits them into sounds.
@@ -224,13 +226,41 @@ After training, the clips are rescored with the new models (their knock scores a
 labels). By default only the labeled clips and the last 24 hours of clips are; the choice under
 the Train button can rescore every clip, or none.
 
-The running service picks up a new model within seconds. The previous one is kept in
+**A worse model does not replace a better one.** A new model becomes the active one only if
+it is at least as good as the active one in its own fair test: it must find at least as many
+knocks (the share of knock clips above its threshold) and keep within the false-alarm budget
+(`training.false_alarms_per_week`). A tie goes to the new model, which has seen more labels; a
+model that finds fewer knocks, or cannot meet the budget, is kept in the Models list with the
+reason ("trained, not activated: ...") and the detector keeps the model it had. The numbers
+come from each model's own cross-validation, on the clips labeled when it was trained, so a
+newer model is usually measured on more and harder clips: if you know better, **Make active**
+overrides the comparison, and `sound-detector train --always` skips it. The first model, and a
+model replacing one trained on a different YAMNet file, are always activated.
+
+The running service picks up a new active model within seconds. The previous one is kept in
 `models/history/`, with the report it came with. The **Models** list in the Train tab shows every
 model trained, with what it found and its thresholds: "results" opens a model's full report, and
 "Make active" switches the detector back to it (the current one stays in the list). Every model file (about 45 kB, plus about
 50 bytes per training clip) lists its training set: each clip's id and the label it had at
 training time, so any past model stays traceable after labels change or clips are deleted. A model is tied to the YAMNet file it was trained with, so a different
 YAMNet file means retraining.
+
+**Would an older model have caught this clip?** `sound-detector score <clip id>` scores one clip
+with the active model and every previous one, and says which of them had trained on it (those
+scores prove nothing: only a model that never saw the clip tells you how it would have done on
+a new sound).
+
+### Weekly retraining
+
+Settings → Training → **Retrain every week** (off by default; weekday and hour are chosen
+there). At that time, each detection target whose labels changed since its last training
+(a clip labeled, relabeled or re-marked; "unsure" and unlabeled sounds don't count) is trained
+again, with the same rules as a manual training: the new model only becomes active if it is
+better. Nothing labeled, nothing to do. The Train tab shows when the next check is and what the
+last one did (`auto_train.json` in the data directory keeps it). Switching it on does not train
+right away: the first check is at the next chosen time, and a check missed while the service was
+down is made up once. It runs inside the service, so it needs `sound-detector run`, not
+`sound-detector ui` alone.
 
 ## Home Assistant
 
@@ -352,7 +382,8 @@ Raw topics, under `topic_prefix` (default `sound_detector`):
 ```text
 sound-detector run              listen, collect, detect, publish, serve the UI (the service)
 sound-detector ui               serve the labeling UI only
-sound-detector train --target knock
+sound-detector train --target knock    [--always]  (activate even if the new model is not better)
+sound-detector score CLIP_ID           score one clip with the active and every previous model
 sound-detector import FILE...   [--label knock] [--whole]
 sound-detector check            print the stream's levels
 sound-detector download-model   fetch the pinned YAMNet model
