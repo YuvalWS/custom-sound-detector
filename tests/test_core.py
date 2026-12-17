@@ -680,11 +680,12 @@ def test_password_signs_the_browser_in_for_months(tmp_path):
     # The cookie alone is enough, until it expires or the password changes.
     with urllib.request.urlopen(urllib.request.Request(base + "/api/status", headers={"Cookie": token})) as resp:
         assert resp.status == 200
-    for bad in ("sd_session=" + token.split("=", 1)[1][:-1] + "0", "sd_session=1.abc"):
+    value = token.split("=", 1)[1]
+    forged = value[:-1] + ("1" if value[-1] == "0" else "0")  # always differs from the real signature
+    for bad in ("sd_session=" + forged, "sd_session=1.abc"):
         with pytest.raises(urllib.error.HTTPError) as err:
             urllib.request.urlopen(urllib.request.Request(base + "/api/status", headers={"Cookie": bad}))
         assert err.value.code == 401
-    value = token.split("=", 1)[1]
     import time as _time
 
     assert not server.session_valid(value, "Basic other")
