@@ -1162,6 +1162,24 @@ def test_counted_threshold_fits_the_weekly_budget():
     assert crowded["threshold"] == 0.99 and not crowded["rule"]["met"]
 
 
+def test_threshold_moves_up_where_no_knock_is_lost():
+    from sounddetector.train import counted_threshold, in_the_gap
+
+    knocks = np.array([0.4, 0.65, 0.73, 0.9])
+    assert in_the_gap(0.66, knocks) == 0.69  # halfway to 0.73: the same two knocks
+    assert in_the_gap(0.73, knocks) == 0.73 and in_the_gap(0.95, knocks) == 0.95
+    others = np.array([0.7, 0.68, 0.67, 0.2])
+    low = counted_threshold(others, 7, 3)
+    high = counted_threshold(others, 7, 3, in_the_gap(low["threshold"], knocks))
+    assert (low["threshold"], low["rule"]["above_threshold"]) == (0.5, 3)
+    # From 0.5 the weakest knock found is 0.65, and halfway there is 0.57.
+    assert high["threshold"] == 0.57 and high["rule"]["met"]
+    tight = counted_threshold(others, 7, 2)["threshold"]
+    assert tight == 0.68
+    raised = counted_threshold(others, 7, 2, in_the_gap(tight, knocks))
+    assert raised["threshold"] == 0.7 and raised["rule"]["estimated_per_week"] == 1.0
+
+
 def test_rhythm_tells_a_knock_from_a_single_thud():
     from sounddetector.clipcheck import FEATURES, RHYTHM_FEATURES, features, rhythm
 
@@ -1176,11 +1194,12 @@ def test_rhythm_tells_a_knock_from_a_single_thud():
 
 def _weeks_of_sounds(store):
     """Three weeks: a visit with a knock on most days, a chime and an unlabeled thud on every day."""
-    import time
+    from datetime import datetime
 
-    now = time.time()
+    # From noon: counted from the time of the run, sounds slipped past midnight in a late one.
+    noon = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
     for d in range(1, 25):
-        when = now - d * 86400 + 3600 * (d % 2)
+        when = noon - d * 86400 + 3600 * (d % 2)
         k = store.save(knock(knock(noise(3), 1.0), 1.25), {"source": "door", "recorded_at": when}, enforce_rate=False)
         store.set_label(k["id"], "knock")
         store.set_seen(k["id"], d % 3 != 0)

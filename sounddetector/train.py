@@ -243,6 +243,19 @@ def counted_threshold(scores: np.ndarray, days: int, budget_per_week: float, flo
         "estimated_per_week": round(above / days * 7, 1)}}
 
 
+def in_the_gap(threshold: float, target_scores: np.ndarray) -> float:
+    """The threshold raised halfway to the weakest target clip it finds.
+
+    The lowest threshold within the budget often has no target clip just above it: a higher one
+    finds the same clips with fewer false alarms. Only halfway, so that a slightly weaker knock
+    than any so far is still found.
+    """
+    found = target_scores[target_scores >= threshold]
+    if not len(found):
+        return threshold
+    return max(threshold, float(np.floor((threshold + found.min()) / 2 * 100 + 1e-6) / 100))
+
+
 def by_door(clips: list[dict], scores: np.ndarray, threshold: float, maybe_threshold: float) -> dict:
     """How many of the target's clips were found, at our door, at a neighbour's, and not known."""
     out = {}
@@ -383,13 +396,13 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
     heard = np.array(heard, dtype=int)
     epd = _events_per_day(store)
 
-    def pick(scores: np.ndarray, budget: float) -> dict:
+    def pick(scores: np.ndarray, budget: float, floor: float = FLOOR) -> dict:
         """The threshold for a budget, from the scores of `used`, then `other`."""
         if counted:
-            return counted_threshold(scores[heard], days, budget)
+            return counted_threshold(scores[heard], days, budget, floor)
         # Every labeled non-target clip counts as an everyday sound, imported ones too: an imported
         # recording that scores high is a false alarm waiting to happen (and errs on the safe side).
-        return budget_threshold(scores[:len(used)][~truth], epd, budget)
+        return budget_threshold(scores[:len(used)][~truth], epd, budget, floor)
 
     budget = float(false_alarms_per_week)
     with_check = bool(clip_check and n_splits >= 2 and truth.sum() >= MIN_CHECK_CLIPS)
@@ -439,11 +452,16 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
             as_heard = np.where(fired, 1.0, all_scores)
         else:
             as_heard = all_scores
-        choice = pick(as_heard, budget)
+        oof = all_scores[:len(used)]
+
+        def settle(budget: float) -> dict:
+            """The lowest threshold within the budget, raised where that loses no target clip."""
+            return pick(as_heard, budget, in_the_gap(pick(as_heard, budget)["threshold"], oof[truth]))
+
+        choice = settle(budget)
         # Heads-ups on top of the alarms: a budget of its own below the alarm budget would put
         # the "maybe" threshold above the alarm threshold, where it means nothing.
-        maybe = pick(as_heard, budget + float(maybe_per_week))
-        oof = all_scores[:len(used)]
+        maybe = settle(budget + float(maybe_per_week))
     else:
         sustain, oof, live_threshold = 0.0, np.zeros(len(used)), 0.5
         choice = {"threshold": 0.5, "rule": {"note": "too few clips to cross-validate"}}
