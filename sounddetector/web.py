@@ -262,6 +262,8 @@ class Server:
             clips = [c for c in clips if c.get("label") == label]
         if q.get("detected") == "1":
             clips = [c for c in clips if c.get("detections")]
+        if q.get("door"):  # ours, neighbour, or none: not known yet
+            clips = [c for c in clips if (c.get("door") or "none") == q["door"]]
         if q.get("source") == "import":
             clips = [c for c in clips if c.get("imported_from")]
         if q.get("find"):
@@ -302,6 +304,18 @@ class Server:
         fair = self.fair_scores(q.get("target", KNOCK))
         page = [{**c, "fair_score": fair[c["id"]]} if c["id"] in fair else c for c in page]
         return {"total": total, "clips": page}
+
+    def set_door(self, clip_id: str, data: dict) -> dict:
+        """{"door": "ours" | "neighbour" | null} sets it by hand; {"seen": true | false | null} is what
+        the door camera saw. "group" does the same to every clip the sound was cut into."""
+        if ("seen" in data) == ("door" in data):
+            raise ValueError("send either door (set by hand) or seen (what the camera saw)")
+        for cid in self.store.group_ids(clip_id) if data.get("group") else [clip_id]:
+            if "seen" in data:
+                self.store.set_seen(cid, data["seen"])
+            else:
+                self.store.set_door(cid, data["door"] or None)
+        return self.store.get(clip_id)
 
     def import_audio(self, body: bytes, name: str, label: str | None, split: bool) -> dict:
         if label and not valid_label(label):
@@ -771,10 +785,14 @@ class Server:
                                                        q.get("split", "1") == "1"))
                         return
                     data = json.loads(self._body() or b"{}")
-                    if len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] == "label":
+                    if len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] == "door":
+                        self._json(server.set_door(parts[2], data))
+                    elif len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] == "label":
                         # "group": also label the still-unlabeled clips the same sound was cut into.
                         label_fn = server.store.label_group if data.get("group") else server.store.set_label
-                        self._json(label_fn(parts[2], data.get("label") or None, data.get("note")))
+                        result = label_fn(parts[2], data.get("label") or None, data.get("note"))
+                        # One button can set both: "a knock, but the neighbours'".
+                        self._json(server.set_door(parts[2], data) if data.get("door") else result)
                     elif len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] == "span":
                         self._json(server.store.set_span(parts[2], data.get("span")))
                     elif len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] == "split":
@@ -787,6 +805,9 @@ class Server:
                     elif parts == ["api", "bulk-label"]:
                         label = data.get("label") or None
                         done = [server.store.set_label(i, label)["id"] for i in data.get("ids", [])]
+                        self._json({"updated": len(done)})
+                    elif parts == ["api", "bulk-door"]:
+                        done = [server.store.set_door(i, data.get("door") or None) for i in data.get("ids", [])]
                         self._json({"updated": len(done)})
                     elif parts == ["api", "bulk-delete"]:
                         deleted = 0

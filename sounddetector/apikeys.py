@@ -4,7 +4,7 @@ A key is sent as `Authorization: Bearer <key>` (or `X-API-Key: <key>`). Only its
 stored, in <data_dir>/api_keys.json (readable by the service alone), so a key is shown once,
 when it is created. Each key has a scope:
 
-- `labeling`: read clips, their audio and the reports, and set labels and marks. Enough for
+- `labeling`: read clips, their audio and the reports, and set labels, doors and marks. Enough for
   a Home Assistant alert that sends the recording and labels it from a button.
 - `full`: everything the UI can do, except managing keys: that needs the UI password, so a
   leaked key can't mint more keys or hide itself.
@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 SCOPES = {
-    "labeling": "read clips, audio and reports; set labels and marks",
+    "labeling": "read clips, audio and reports; set labels, doors and marks",
     "full": "everything except managing API keys",
 }
 PREFIX = "sdk_"
@@ -108,4 +108,4 @@ def allowed(scope: str, method: str, parts: list[str]) -> bool:
         return (parts in (["api", "status"], ["api", "clips"], ["api", "report"])
                 or (len(parts) == 3 and parts[:2] == ["api", "clips"])
                 or (len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] in ("audio", "group-audio")))
-    return len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] in ("label", "span")
+    return len(parts) == 4 and parts[:2] == ["api", "clips"] and parts[3] in ("label", "span", "door")

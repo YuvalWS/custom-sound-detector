@@ -4,11 +4,15 @@ Positives are clips labeled with the target. Negatives are all other labeled cli
 (`not_knock` and every category). `unsure` and unlabeled clips are left out. A clip with a
 marked span (the part the label is about) contributes only the windows inside it.
 
-Evaluation is cross-validated by clip, so windows of one clip never sit on both sides.
-It scores every window of a held-out clip, as the live detector hears it, and a clip's score
-is the level its window scores stay at for `sustain` seconds (features.sustained_score).
-Training tries a few sustain lengths and keeps the one that finds the most clips within the
-false-alarm budget; the live detector applies the same rule.
+Evaluation is cross-validated by visit (clips recorded within minutes of each other), so
+the second knock of a visitor is never tested on a model that learned the first. It scores
+every window of a held-out clip, as the live detector hears it. The live detector fires when
+the window scores stay above its threshold for `sustain` seconds (features.sustained_score);
+training tries a few lengths and keeps the one that finds the most clips within the budget.
+
+With enough target clips, a second small model then judges each whole clip by the rhythm of
+its hits (clipcheck.py), and `threshold` and `maybe_threshold` apply to that score. It learns
+from held-out window scores only, and is itself tested on visits it did not see.
 
 Every training clip is also learned from quieter copies of itself, mixed with real background
 noise (features.quieter_copies): a soft knock is a loud knock heard from further away. Only
@@ -25,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import clipcheck
 from .classifier import (
     TargetModel,
     active_data,
@@ -33,7 +38,7 @@ from .classifier import (
     last_training_set,
     model_path,
 )
-from .config import NOT_KNOCK, UNSURE
+from .config import DOORS, NOT_KNOCK, OURS, UNSURE
 from .features import SUSTAIN_OPTIONS, audible, clip_features, quieter_copies, sustained_score, training_windows
 from .store import ClipStore
 
@@ -134,7 +139,11 @@ def _events_per_day(store: ClipStore) -> float | None:
 
 GRID = (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.93, 0.96, 0.98, 0.99)  # thresholds the report tabulates
 FLOOR = 0.5  # where the model itself starts to say "yes"; the budget can only raise it
-MAYBE_FLOOR = 0.2  # the "maybe" threshold may go lower: it is a quiet heads-up, not an alarm
+VISIT_GAP = 300  # seconds: clips closer together than this belong to one visit
+MIN_CHECK_CLIPS = 20  # target clips needed before the clip check is trained
+LIVE_SHARE = 0.25  # of the alarm budget, for the live detector when the clip check decides the rest
+RATE_DAYS = 28  # how far back the false alarms a week are counted
+MIN_RATE_DAYS = 7  # ...and the fewest days that count can rest on
 
 
 def _model_fields(final) -> dict:
@@ -178,6 +187,73 @@ def budget_threshold(neg_scores: np.ndarray, events_per_day: float | None, budge
     return {"threshold": t, "rule": rule}
 
 
+def visits(clips: list[dict]) -> np.ndarray:
+    """A visit number for each clip: clips recorded within VISIT_GAP of the one before share it.
+    An imported file is a visit of its own (its clips carry the time of the import)."""
+    out = np.zeros(len(clips), dtype=int)
+    files: dict[str, int] = {}
+    when = []
+    n = 0
+    for i, m in enumerate(clips):
+        if m.get("imported_from"):
+            if m["imported_from"] not in files:
+                files[m["imported_from"]] = n
+                n += 1
+            out[i] = files[m["imported_from"]]
+        else:
+            when.append((datetime.fromisoformat(m["recorded_at"]).timestamp(), i))
+    last = None
+    for t, i in sorted(when):
+        if last is None or t - last > VISIT_GAP:
+            n += 1
+        out[i], last = n, t
+    return out
+
+
+def _folds(groups: np.ndarray, truth: np.ndarray) -> int:
+    """How many folds these groups allow: each needs target clips and other clips."""
+    return int(min(5, len(set(groups[truth])), len(set(groups[~truth]))))
+
+
+def live_sounds(store: ClipStore, target: str) -> tuple[list[dict], int]:
+    """The sounds other than the target that the detector saved in the last RATE_DAYS days, and
+    on how many days it saved any. Unlabeled ones count as other sounds, so a rate based on
+    them is on the high side."""
+    since = (datetime.now().astimezone() - timedelta(days=RATE_DAYS)).isoformat()
+    live = [m for m in store.all() if not m.get("imported_from") and m["recorded_at"] >= since]
+    return [m for m in live if m.get("label") not in (target, UNSURE)], len({m["day"] for m in live})
+
+
+def counted_threshold(scores: np.ndarray, days: int, budget_per_week: float, floor: float = FLOOR) -> dict:
+    """The lowest threshold whose false alarms, counted on the real sounds of `days` days, fit
+    the weekly budget.
+
+    Better than budget_threshold when there are enough days: that one takes the labeled sounds
+    for a fair sample of everything heard, but people label the sounds that resemble a knock,
+    so it came out 8 to 20 times too high (2026-12-22).
+    """
+    allowed = int(np.floor(budget_per_week / 7.0 * days))
+    ranked = np.sort(scores)[::-1]
+    t = floor if allowed >= len(ranked) else float(np.ceil(ranked[allowed] * 100 + 1e-6) / 100)
+    t = round(min(max(t, floor), 0.99), 2)
+    above = int(np.sum(scores >= t))
+    return {"threshold": t, "rule": {
+        "budget_per_week": budget_per_week, "counted_days": days, "everyday_sounds": len(scores),
+        "allowed_among_them": allowed, "above_threshold": above, "met": above <= allowed,
+        "estimated_per_week": round(above / days * 7, 1)}}
+
+
+def by_door(clips: list[dict], scores: np.ndarray, threshold: float, maybe_threshold: float) -> dict:
+    """How many of the target's clips were found, at our door, at a neighbour's, and not known."""
+    out = {}
+    for door in (*DOORS, "unknown"):
+        s = np.array([x for m, x in zip(clips, scores, strict=True)
+                      if (m.get("door") if m.get("door") in DOORS else "unknown") == door])
+        out[door] = {"clips": len(s), "found": int(np.sum(s >= threshold)),
+                     "maybe_found": int(np.sum(s >= maybe_threshold))}
+    return out
+
+
 def noise_pool(store: ClipStore, clips: list[dict], gate: float | None, size: int = 40) -> list[np.ndarray]:
     """Real background to mix into quieter copies: the quietest clips labeled not_knock."""
     limit = (gate if gate is not None else -45.0) + 3
@@ -200,13 +276,14 @@ def options(cfg: dict) -> dict:
             "maybe_per_week": float(t["maybe_per_week"]),
             "model": t.get("model") if t.get("model") in MODEL_KINDS else "logistic",
             "quieter_db": [float(g) for g in t.get("quieter_copies_db") or []],
-            "min_dbfs": float(cfg["collection"]["min_dbfs"])}
+            "min_dbfs": float(cfg["collection"]["min_dbfs"]),
+            "clip_check": bool(t.get("clip_check", True))}
 
 
 def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_pos: int = 5,
           min_neg: int = 10, false_alarms_per_week: float = 1.0, maybe_per_week: float = 7.0,
           quieter_db=(), min_dbfs: float | None = None, progress=None, model: str = "logistic",
-          activate: str = "if_better") -> dict:
+          activate: str = "if_better", clip_check: bool = True) -> dict:
     """Train a model and return the report (report["activation"] says what became of the model).
 
     With activate="if_better" the new model becomes the active one, <data_dir>/models/<target>.json,
@@ -265,29 +342,72 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
         labels = [y[mask]] + [np.full(len(e), truth[g]) for g in clip_ids for e in extra[g]]
         return _fit(np.concatenate(parts), np.concatenate(labels), C, model)
 
-    n_splits = int(min(5, truth.sum(), (~truth).sum()))
+    # Keep each visit on one side of the test. A small or bulk-recorded set may hold too few
+    # visits for that; then a clip is the unit.
+    visit = visits(used)
+    grouped_by = "visit"
+    n_splits = _folds(visit, truth)
+    if n_splits < 2:
+        visit, grouped_by = np.arange(len(used)), "clip"
+        n_splits = _folds(visit, truth)
     oof_probs: list = [np.zeros(1)] * len(used)  # held-out window scores of each clip
     if n_splits >= 2:
         say(f"cross-validating ({n_splits} folds)")
         cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=0)
-        for tr, te in cv.split(X, y, groups):
+        for tr, te in cv.split(X, y, visit[groups]):
             params = fit(np.unique(groups[tr]))
             for g in np.unique(groups[te]):
                 oof_probs[g] = _predict(params, full[g][0])
-    # Every labeled non-target clip counts as an everyday sound, imported ones too: an imported
-    # recording that scores high is a false alarm waiting to happen (and errs on the safe side).
+    say("training the final model on all clips")
+    final = fit(np.arange(len(used)))
+
+    # False alarms a week: counted on what the detector really heard, once it has heard enough.
+    # A labeled clip is judged by its held-out scores; an unlabeled one was never learned from.
+    live, days = live_sounds(store, target)
+    counted = days >= MIN_RATE_DAYS and n_splits >= 2
+    row_of = {m["id"]: i for i, m in enumerate(used)}
+    other, heard = [], []  # (clip, window scores, starts) of the unlabeled ones; index into used + other
+    if counted:
+        for m in live:
+            if m["id"] in row_of:
+                heard.append(row_of[m["id"]])
+            elif not m.get("label"):
+                try:
+                    feats = clip_features(store, yamnet, m["id"])
+                except (OSError, ValueError, KeyError):
+                    continue
+                heard.append(len(used) + len(other))
+                other.append((m, _predict(final, feats["emb"].astype(np.float32)),
+                              np.asarray(feats["starts"], dtype=np.float64)))
+        say(f"counting false alarms on {len(heard)} sounds saved on {days} days")
+    heard = np.array(heard, dtype=int)
     epd = _events_per_day(store)
+
+    def pick(scores: np.ndarray, budget: float) -> dict:
+        """The threshold for a budget, from the scores of `used`, then `other`."""
+        if counted:
+            return counted_threshold(scores[heard], days, budget)
+        # Every labeled non-target clip counts as an everyday sound, imported ones too: an imported
+        # recording that scores high is a false alarm waiting to happen (and errs on the safe side).
+        return budget_threshold(scores[:len(used)][~truth], epd, budget)
+
+    budget = float(false_alarms_per_week)
+    with_check = bool(clip_check and n_splits >= 2 and truth.sum() >= MIN_CHECK_CLIPS)
+    live_budget = budget * LIVE_SHARE if with_check else budget
     sustain_options = []
+    check = None
     if n_splits >= 2:
         best = None
         for sustain in SUSTAIN_OPTIONS:
-            scores = np.array([sustained_score(p, full[i][1], sustain) for i, p in enumerate(oof_probs)])
-            c = budget_threshold(scores[~truth], epd, float(false_alarms_per_week))
-            found = int(np.sum(scores[truth] >= c["threshold"]))
-            false = int(np.sum(scores[~truth] >= c["threshold"]))
+            scores = np.array([sustained_score(p, full[i][1], sustain) for i, p in enumerate(oof_probs)]
+                              + [sustained_score(p, starts, sustain) for _, p, starts in other])
+            c = pick(scores, live_budget)
+            mine = scores[:len(used)]
+            found = int(np.sum(mine[truth] >= c["threshold"]))
+            false = int(np.sum(mine[~truth] >= c["threshold"]))
             # What other thresholds would do at this sustain: for choosing an override by hand.
-            grid = [{"threshold": t, "found": int(np.sum(scores[truth] >= t)),
-                     "false_alarms": int(np.sum(scores[~truth] >= t))} for t in GRID]
+            grid = [{"threshold": t, "found": int(np.sum(mine[truth] >= t)),
+                     "false_alarms": int(np.sum(mine[~truth] >= t))} for t in GRID]
             sustain_options.append({"sustain": sustain, "threshold": c["threshold"], "found": found,
                                     "false_alarms": false, "grid": grid})
             # Within the budget, the most found. When no sustain fits it, the fewest false alarms:
@@ -296,24 +416,60 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
             key = (True, found, -false) if met else (False, -false, found)
             if best is None or key > best[0]:
                 best = (key, sustain, scores, c)
-        _, sustain, oof, choice = best
-        # Heads-ups on top of the alarms: a budget of its own below the alarm budget would put
-        # the "maybe" threshold above the alarm threshold, where it means nothing.
-        maybe = budget_threshold(oof[~truth], epd, float(false_alarms_per_week) + float(maybe_per_week),
-                                 floor=MAYBE_FLOOR)
+        _, sustain, all_scores, choice = best
+        live_threshold = choice["threshold"]
         say("sustain: " + ", ".join(f"{o['sustain']:.1f}s finds {o['found']}, {o['false_alarms']} false"
                                     for o in sustain_options) + f"; using {sustain:.1f}s")
+        if with_check:
+            say("training the clip check (the rhythm of the whole clip)")
+            F = np.array([clipcheck.features(p, full[i][1], store.samples(used[i]["id"]))
+                          for i, p in enumerate(oof_probs)])
+            checked = np.zeros(len(used))
+            repeats = 3  # different splits, averaged: one split of ~100 clips is noisy
+            for seed in range(repeats):
+                cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+                for tr, te in cv.split(F, truth, visit):
+                    checked[te] += clipcheck.predict(clipcheck.fit(F[tr], truth[tr]), F[te]) / repeats
+            check = clipcheck.fit(F, truth)
+            fired = all_scores >= live_threshold
+            all_scores = np.concatenate([checked, [
+                float(clipcheck.predict(check, clipcheck.features(p, starts, store.samples(m["id"])))[0])
+                for m, p, starts in other]])
+            # A sound that fires the live detector alarms whatever the check says afterwards.
+            as_heard = np.where(fired, 1.0, all_scores)
+        else:
+            as_heard = all_scores
+        choice = pick(as_heard, budget)
+        # Heads-ups on top of the alarms: a budget of its own below the alarm budget would put
+        # the "maybe" threshold above the alarm threshold, where it means nothing.
+        maybe = pick(as_heard, budget + float(maybe_per_week))
+        oof = all_scores[:len(used)]
     else:
-        sustain, oof = 0.0, np.zeros(len(used))
+        sustain, oof, live_threshold = 0.0, np.zeros(len(used)), 0.5
         choice = {"threshold": 0.5, "rule": {"note": "too few clips to cross-validate"}}
         maybe = {"threshold": 0.5, "rule": choice["rule"]}
+        as_heard = oof
     threshold = choice["threshold"]
     maybe_threshold = min(maybe["threshold"], threshold)
     maybe_found = int(np.sum(oof[truth] >= maybe_threshold))
     maybe_false = int(np.sum(oof[~truth] >= maybe_threshold))
 
-    say("training the final model on all clips")
-    final = fit(np.arange(len(used)))
+    # Per week, and how many of them with someone at our door: only those can ring the bell in a
+    # home that checks its door camera before alerting.
+    heard_clips = [used[i] if i < len(used) else other[i - len(used)][0] for i in heard]
+    at_door = np.array([m.get("door") == OURS for m in heard_clips], dtype=bool)
+    camera_knows = bool(heard_clips) and np.mean([m.get("door") in DOORS for m in heard_clips]) >= 0.9
+    target_clips = [m for m, t in zip(used, truth, strict=True) if t]
+    thresholds = []
+    for t in sorted({threshold, maybe_threshold, *(g for g in GRID if g < 0.96)}, reverse=True):
+        row = {"threshold": t, "found": int(np.sum(oof[truth] >= t)),
+               "ours_found": by_door(target_clips, oof[truth], t, t)[OURS]["found"]}
+        if counted:
+            above = as_heard[heard] >= t
+            row["per_week"] = round(float(np.sum(above)) / days * 7, 1)
+            if camera_knows:
+                row["per_week_at_door"] = round(float(np.sum(above & at_door)) / days * 7, 1)
+        thresholds.append(row)
 
     pred = oof >= threshold
     tp, fp, fn = int(np.sum(pred & truth)), int(np.sum(pred & ~truth)), int(np.sum(~pred & truth))
@@ -335,6 +491,7 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
             "above_threshold": row["above"],
         })
     clip_scores = sorted(({"id": m["id"], "label": m["label"], "score": round(float(s), 3)}
+                          | ({"door": m["door"]} if m.get("door") else {})
                           for m, s in zip(used, oof, strict=True)),
                          key=lambda r: -r["score"])
     confusing = [r for r in clip_scores if (r["label"] == target) != (r["score"] >= threshold)]
@@ -348,6 +505,12 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
         "negative_clips": int((~truth).sum()),
         "windows": int(len(X)),
         "folds": n_splits,
+        "grouped_by": grouped_by,
+        "visits": len(set(visit[truth])) if grouped_by == "visit" else None,
+        "clip_check": check is not None,
+        "live_threshold": live_threshold if check else threshold,
+        "by_door": by_door(target_clips, oof[truth], threshold, maybe_threshold),
+        "thresholds": thresholds,
         "threshold": threshold,
         "sustain": sustain,
         "sustain_options": sustain_options,
@@ -370,6 +533,8 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
         "threshold": threshold,
         "maybe_threshold": maybe_threshold,
         "sustain": sustain,
+        "check": check,
+        "live_threshold": live_threshold if check else threshold,
         **_model_fields(final),
         "yamnet_sha256": yamnet.sha256,
         "C": C,
@@ -401,7 +566,8 @@ def train(store: ClipStore, yamnet, target: str, data_dir, C: float = 1.0, min_p
     rule = choice["rule"]
     fa = f"about {rule['estimated_per_week']} false alarms a week" if "estimated_per_week" in rule else \
         "false alarm rate unknown until a full day of listening is counted"
-    say(f"{saved}: threshold {threshold} held for {sustain:.1f}s, finds {round(100 * report['cv']['recall'])}% of "
+    held = "for the whole clip" if check else f"held for {sustain:.1f}s"
+    say(f"{saved}: threshold {threshold} {held}, finds {round(100 * report['cv']['recall'])}% of "
         f"{target} clips, {fa}")
     say(("the new model is now active: " if become else "the active model stays, the new one is NOT used: ") + why)
     mrule = maybe["rule"]
@@ -420,10 +586,11 @@ def score_with_every_model(store: ClipStore, yamnet, data_dir, target: str, clip
 
     feats = clip_features(store, yamnet, clip_id)
     emb = feats["emb"].astype(np.float32)
+    samples = store.samples(clip_id)
     out = []
     for row in list_models(data_dir, target):
         model = load_model(data_dir, target, row["id"])
-        score = sustained_score(model.predict(emb), feats["starts"], model.sustain)
+        score = clipcheck.clip_score(model, model.predict(emb), feats["starts"], samples)
         out.append({"id": row["id"], "active": row["active"], "trained_at": model.trained_at,
                     "kind": model.kind, "score": round(float(score), 3), "threshold": model.threshold,
                     "maybe_threshold": model.maybe_threshold,

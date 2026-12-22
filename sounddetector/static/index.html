@@ -52,7 +52,7 @@ kbd { font: 12px ui-monospace, monospace; border: 1px solid var(--border); borde
 .big-labels { display: grid; grid-template-columns: 2fr 2fr 1fr 1fr; gap: 10px; margin-top: 14px; }
 .big-labels .btn { padding: 14px 10px; font-size: 16px; font-weight: 600; }
 .btn.knock { background: var(--knock); color: var(--accent-text); border-color: var(--knock); }
-.btn.knock.current, .btn.neg.current, .cat.current { outline: 3px solid var(--warn); outline-offset: 2px; }
+.btn.knock.current, .btn.neg.current, .btn[data-door].current, .cat.current { outline: 3px solid var(--warn); outline-offset: 2px; }
 .cats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .cat { border: 1px solid var(--border); background: var(--panel-2); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
 .cat:hover { border-color: var(--accent); }
@@ -133,6 +133,8 @@ a { color: var(--accent); cursor: pointer; }
         <option value="detected:newest">Detections (to catch false alarms)</option>
         <option value="knock:fair_low">Knocks the model doubts most (check the label)</option>
         <option value="negative:fair_high">Other sounds the model hears as knocks (check the label)</option>
+        <option value="knock:newest:ours">Knocks at our door</option>
+        <option value="knock:newest:neighbour">Knocks at a neighbour's door</option>
         <option value="not_knock:newest">"Not a knock" without a category</option>
         <option value="all:newest">Everything, newest first</option>
       </select>
@@ -174,6 +176,13 @@ a { color: var(--accent); cursor: pointer; }
         <button class="btn" data-label="unsure">Unsure<kbd>U</kbd></button>
         <button class="btn danger" id="delete">Delete<kbd>Del</kbd></button>
       </div>
+      <div class="row" id="door-row" style="margin-top:12px; gap:8px">
+        <span class="small muted">Whose door</span>
+        <button class="btn" data-door="ours">Our door<kbd>O</kbd></button>
+        <button class="btn" data-door="neighbour">A neighbour's<kbd>B</kbd></button>
+        <span class="small muted" id="door-by"></span>
+        <a class="small hidden" id="door-reset">use the camera's answer</a>
+      </div>
       <div class="small muted" style="margin-top:14px">Know what it is? Pick a category instead of "Not a knock" (optional, but it shows what the model confuses):</div>
       <div class="cats" id="cats"></div>
       <div class="row" style="margin-top:10px">
@@ -182,7 +191,7 @@ a { color: var(--accent); cursor: pointer; }
       </div>
     </div>
   </div>
-  <p class="small muted">A clip with a knock in it is a knock, even if there is talking too. If other sounds take up much of the clip, drag across the knock on the spectrogram first: training then learns only from the marked part. When a clip holds two different sounds, like a beep and then a knock, click between them and press S to split it, then label each part. "Unsure" clips are kept but never used for training.</p>
+  <p class="small muted">A clip with a knock in it is a knock, even if there is talking too. If other sounds take up much of the clip, drag across the knock on the spectrogram first: training then learns only from the marked part. When a clip holds two different sounds, like a beep and then a knock, click between them and press S to split it, then label each part. "Unsure" clips are kept but never used for training. A knock at a neighbour's door is still a knock: label it so, and leave whose door it was to the door buttons.</p>
 </section>
 
 <section id="tab-browse" class="hidden">
@@ -195,6 +204,9 @@ a { color: var(--accent); cursor: pointer; }
         <option value="suggestion">Most confident suggestion</option>
       </select>
       <select id="b-suggested" aria-label="Filter by suggested label"></select>
+      <select id="b-door" aria-label="Filter by door">
+        <option value="">Any door</option><option value="ours">Our door</option><option value="neighbour">A neighbour's</option><option value="none">Door not known</option>
+      </select>
       <label class="small row" style="gap:6px"><input type="checkbox" id="b-detected"> Detections only</label>
       <input type="search" id="b-find" placeholder="clip name or video file" style="width:220px" aria-label="Find clips by name or file">
       <button class="btn" id="b-clear">Clear filters</button>
@@ -205,6 +217,8 @@ a { color: var(--accent); cursor: pointer; }
       <span class="small"><b id="b-selcount">0</b> selected</span>
       <select id="b-bulk-label"></select>
       <button class="btn" id="b-apply">Label selected</button>
+      <select id="b-bulk-door" aria-label="Door for the selected clips"><option value="ours">Our door</option><option value="neighbour">A neighbour's</option><option value="">The camera's answer</option></select>
+      <button class="btn" id="b-door-apply">Set door</button>
       <button class="btn" id="b-review">Open selected in Label</button>
       <button class="btn danger" id="b-delete">Delete selected</button>
     </div>
@@ -429,10 +443,10 @@ async function loadAudio(id) {
 
 // ---- label tab ----------------------------------------------------------------------
 const audio = $("audio");
-function queueParams() { const [label, sort] = $("queue").value.split(":"); return { label, sort }; }
+function queueParams() { const [label, sort, door] = $("queue").value.split(":"); return { label, sort, door }; }
 async function loadQueue(keepId) {
-  const { label, sort } = queueParams();
-  const q = label === "detected" ? `label=all&detected=1&sort=${sort}` : `label=${label}&sort=${sort}`;
+  const { label, sort, door } = queueParams();
+  const q = (label === "detected" ? `label=all&detected=1&sort=${sort}` : `label=${label}&sort=${sort}`) + (door ? `&door=${door}` : "");
   const res = await api(`/api/clips?${q}&limit=1000`);
   state.queue = res.clips; state.i = 0;
   if (keepId) { const j = state.queue.findIndex((c) => c.id === keepId); if (j >= 0) state.i = j; }
@@ -480,7 +494,7 @@ async function showClip() {
   $("clip-suggest").innerHTML = sug.length ? `<span class="small muted">Suggested label:</span>` + sug.map(([l, p], i) =>
     `<button class="btn suggest-chip" data-suggest="${esc(l)}" title="Learned from your labels. Click to label it so${i === 0 ? " (A)" : ""}">${esc(pretty(l))} ${Math.round(p * 100)}%${i === 0 ? "<kbd>A</kbd>" : ""}</button>`).join("") : "";
   document.querySelectorAll("[data-label]").forEach((b) => b.classList.toggle("current", b.dataset.label === clip.label));
-  renderCats();
+  renderCats(); renderDoor();
   const onset = $("onset");
   onset.style.display = clip.onset ? "" : "none";
   onset.style.left = `${(clip.onset / clip.duration) * 100}%`;
@@ -514,6 +528,24 @@ async function applyLabel(label) {
     showClip(); refreshStatus();
   } catch (e) { toast(e.message); }
 }
+const DOOR_NAMES = { ours: "our door", neighbour: "neighbour's" };
+function renderDoor() {
+  const c = state.current; if (!c) return;
+  document.querySelectorAll("[data-door]").forEach((b) => b.classList.toggle("current", b.dataset.door === c.door));
+  $("door-by").textContent = c.door_by === "camera" ? (c.door_seen ? "set by the camera: someone was at the door" : "set by the camera: nobody was at the door")
+    : c.door_by === "hand" ? "set by you" : "not known: no camera data for this clip";
+  $("door-reset").classList.toggle("hidden", !(c.door_by === "hand" && typeof c.door_seen === "boolean"));
+}
+async function saveDoor(door) {
+  const clip = state.current; if (!clip) return;
+  try {
+    Object.assign(clip, await post(`/api/clips/${encodeURIComponent(clip.id)}/door`, { door }));
+    toast(clip.door ? `Door: ${DOOR_NAMES[clip.door]}` : "Door cleared");
+  } catch (e) { toast(e.message); }
+  if (state.current === clip) renderDoor();
+}
+document.querySelectorAll("[data-door]").forEach((b) => b.addEventListener("click", () => saveDoor(b.dataset.door)));
+$("door-reset").onclick = () => saveDoor(null);
 function drawCut() {
   const clip = state.current, at = state.cutAt;
   $("cut").classList.toggle("hidden", !(clip && at > 0));
@@ -674,6 +706,8 @@ document.addEventListener("keydown", (e) => {
   else if (k === "c") { if (state.current?.span) saveSpan(null); }
   else if (k === "m") playMarked();
   else if (k === "s") splitCurrent();
+  else if (k === "o") saveDoor("ours");
+  else if (k === "b") saveDoor("neighbour");
   else if (k === "delete" || k === "backspace") deleteCurrent();
   else if (k === "arrowleft") $("prev").click();
   else if (k === "arrowright") $("next").click();
@@ -702,7 +736,7 @@ function fillLabelSelects() {
   t.innerHTML = labels.filter((l) => l !== "unsure").map((l) => `<option value="${esc(l)}">${esc(pretty(l))} (${counts[l] || 0} clips)</option>`).join("");
   t.value = tk || "knock";
 }
-const browseFilter = () => `label=${encodeURIComponent($("b-label").value)}&sort=${$("b-sort").value}&detected=${$("b-detected").checked ? 1 : 0}&find=${encodeURIComponent($("b-find").value.trim())}&suggested=${encodeURIComponent($("b-suggested").value)}`;
+const browseFilter = () => `label=${encodeURIComponent($("b-label").value)}&sort=${$("b-sort").value}&detected=${$("b-detected").checked ? 1 : 0}&find=${encodeURIComponent($("b-find").value.trim())}&suggested=${encodeURIComponent($("b-suggested").value)}&door=${$("b-door").value}`;
 async function loadBrowse(reset = true) {
   if (reset) { browse.offset = 0; browse.rows = []; browse.selected.clear(); $("b-all").checked = false; }
   const res = await api(`/api/clips?${browseFilter()}&offset=${browse.offset}&limit=100`);
@@ -721,7 +755,7 @@ function renderBrowse() {
     <td class="hide-sm small">${esc((c.hints || []).map(([n, s]) => `${n} ${s}`).join(", "))}</td>
     <td class="small">${c.label_suggestions?.length ? `${esc(pretty(c.label_suggestions[0][0]))} ${Math.round(c.label_suggestions[0][1] * 100)}%` : ""}</td>
     <td class="num">${c.scores?.knock !== undefined ? c.scores.knock.toFixed(2) : ""}${c.fair_score !== undefined ? `<div class="small muted" title="Fair-test score in the last training">fair ${c.fair_score.toFixed(2)}</div>` : ""}</td>
-    <td><span class="label-tag ${c.label === "knock" ? "knock" : c.label ? "" : "none"}">${esc(pretty(c.label))}</span></td></tr>`).join("");
+    <td><span class="label-tag ${c.label === "knock" ? "knock" : c.label ? "" : "none"}">${esc(pretty(c.label))}</span>${c.door ? `<div class="small muted">${DOOR_NAMES[c.door]}${c.door_by === "hand" ? " (set by you)" : ""}</div>` : ""}</td></tr>`).join("");
   showSelection();
 }
 // Gmail-style: after "select all" on the loaded rows, offer every clip that matches the filters.
@@ -748,10 +782,10 @@ $("b-all").onchange = (e) => {
   if (e.target.checked) browse.rows.forEach((r) => browse.selected.add(r.id)); else browse.selected.clear();
   renderBrowse();
 };
-["b-label", "b-sort", "b-detected", "b-suggested"].forEach((id) => $(id).onchange = () => loadBrowse());
+["b-label", "b-sort", "b-detected", "b-suggested", "b-door"].forEach((id) => $(id).onchange = () => loadBrowse());
 $("b-more").onclick = () => loadBrowse(false);
 $("b-clear").onclick = () => {
-  $("b-label").value = "all"; $("b-sort").value = "newest"; $("b-detected").checked = false; $("b-find").value = ""; $("b-suggested").value = "";
+  $("b-label").value = "all"; $("b-sort").value = "newest"; $("b-detected").checked = false; $("b-find").value = ""; $("b-suggested").value = ""; $("b-door").value = "";
   loadBrowse();
 };
 $("b-find").addEventListener("input", () => { clearTimeout(loadBrowse._t); loadBrowse._t = setTimeout(() => loadBrowse(), 250); });
@@ -761,6 +795,11 @@ $("b-apply").onclick = async () => {
   const label = $("b-bulk-label").value || null;
   const res = await post("/api/bulk-label", { ids: [...browse.selected], label });
   toast(`Labeled ${res.updated} clips as ${pretty(label)}`); loadBrowse(); refreshStatus();
+};
+$("b-door-apply").onclick = async () => {
+  if (!browse.selected.size) return toast("Select clips first");
+  const res = await post("/api/bulk-door", { ids: [...browse.selected], door: $("b-bulk-door").value || null });
+  toast(`Door set on ${res.updated} clips`); loadBrowse();
 };
 $("b-review").onclick = () => { if (browse.selected.size) openIds([...browse.selected], "Selected in Browse"); };
 $("b-delete").onclick = async () => {
@@ -835,6 +874,23 @@ async function loadModels() {
     try { await post("/api/models/activate", { target, id: m.id, rescore: $("t-rescore").value }); VIEWING = "active"; pollJob(); } catch (e) { toast(e.message); }
   });
 }
+// Found at our door and at the neighbours', and what other thresholds would do.
+function doorPanel(r) {
+  if (!r.by_door || !r.thresholds) return "";
+  const names = { ours: "Our door", neighbour: "A neighbour's", unknown: "Not known" };
+  const share = (n, d) => d ? `${n} of ${d} (${Math.round(100 * n / d)}%)` : "–";
+  const doors = Object.entries(r.by_door).filter(([, d]) => d.clips).map(([k, d]) => `<tr><td>${names[k]}</td>
+    <td class="num">${share(d.found, d.clips)}</td><td class="num">${share(d.maybe_found, d.clips)}</td></tr>`).join("");
+  const ours = r.by_door.ours.clips, week = r.thresholds.some((t) => t.per_week !== undefined), seen = r.thresholds.some((t) => t.per_week_at_door !== undefined);
+  const rows = r.thresholds.map((t) => `<tr><td>${t.threshold.toFixed(2)}${t.threshold === r.threshold ? " <b>alarm</b>" : t.threshold === r.maybe?.threshold ? " <b>maybe</b>" : ""}</td>
+    <td class="num">${share(t.found, r.positive_clips)}</td>${ours ? `<td class="num">${share(t.ours_found, ours)}</td>` : ""}
+    ${week ? `<td class="num">${t.per_week ?? ""}</td>` : ""}${seen ? `<td class="num">${t.per_week_at_door ?? ""}</td>` : ""}</tr>`).join("");
+  return `<div class="panel"><b>By door</b>
+    <div style="overflow-x:auto"><table><thead><tr><th>Door</th><th class="num">Found</th><th class="num">Found, with maybes</th></tr></thead><tbody>${doors}</tbody></table></div>
+    <details style="margin-top:12px"><summary class="small">What other thresholds would do</summary>
+    <div style="overflow-x:auto"><table><thead><tr><th>Threshold</th><th class="num">Found</th>${ours ? `<th class="num">At our door</th>` : ""}
+      ${week ? `<th class="num">False a week</th>` : ""}${seen ? `<th class="num">...with someone at the door</th>` : ""}</tr></thead><tbody>${rows}</tbody></table></div></details></div>`;
+}
 async function loadReport() {
   loadSuggestReport();
   await loadModels();
@@ -857,18 +913,20 @@ async function loadReport() {
       ${old ? `<span class="small" style="color:var(--warn)">not active</span> <a id="view-active">show the active one</a>` : ""}</div>
     <div class="cards">
       <div class="card"><div class="muted small">Clips used</div><div class="v">${r.clips}</div><div class="small muted">${r.positive_clips} ${esc(pretty(target).toLowerCase())}, ${r.negative_clips} other</div></div>
-      <div class="card"><div class="muted small">Threshold</div><div class="v">${r.threshold.toFixed(2)}</div><div class="small muted">${r.sustain ? `held for ${r.sustain.toFixed(1)} s, ` : ""}${rule.budget_per_week !== undefined ? `lowest within ${rule.budget_per_week} false alarm${rule.budget_per_week === 1 ? "" : "s"}/week` : esc(rule.note || "")}</div></div>
+      <div class="card"><div class="muted small">Threshold</div><div class="v">${r.threshold.toFixed(2)}</div><div class="small muted">${r.clip_check ? "for the whole clip, " : r.sustain ? `held for ${r.sustain.toFixed(1)} s, ` : ""}${rule.budget_per_week !== undefined ? `lowest within ${rule.budget_per_week} false alarm${rule.budget_per_week === 1 ? "" : "s"}/week` : esc(rule.note || "")}</div></div>
       ${r.maybe ? `<div class="card"><div class="muted small">“Maybe” threshold</div><div class="v">${r.maybe.threshold.toFixed(2)}</div><div class="small muted">finds ${r.maybe.found} of ${r.positive_clips}, ${r.maybe.false_alarms} other sound${r.maybe.false_alarms === 1 ? "" : "s"} above it${r.maybe.rule?.estimated_per_week !== undefined ? `, about ${r.maybe.rule.estimated_per_week}/week` : ""}</div></div>` : ""}
       <div class="card"><div class="muted small">Found (recall)</div><div class="v">${Math.round(cv.recall * 100)}%</div><div class="small muted">${cv.true_positives} found, ${cv.missed} missed</div></div>
-      <div class="card"><div class="muted small">False alarms (estimate)</div><div class="v">${rule.estimated_per_week !== undefined ? `≈ ${rule.estimated_per_week}/week` : "?"}</div><div class="small muted">${rule.events_per_day ? `${rule.above_threshold} of ${rule.everyday_sounds} labeled sounds, ~${Math.round(rule.events_per_day)} sounds/day` : "needs a full day of listening"}</div></div>
+      <div class="card"><div class="muted small">False alarms (estimate)</div><div class="v">${rule.estimated_per_week !== undefined ? `≈ ${rule.estimated_per_week}/week` : "?"}</div><div class="small muted">${rule.counted_days ? `${rule.above_threshold} counted on ${rule.counted_days} days` : rule.events_per_day ? `${rule.above_threshold} of ${rule.everyday_sounds} labeled sounds, ~${Math.round(rule.events_per_day)} sounds/day` : "needs a full day of listening"}</div></div>
     </div>
-    <p class="small muted">Measured on clips the model did not see while training (${r.folds}-fold cross-validation). False alarms are the share of
-      labeled everyday sounds that would alarm, times the sounds heard per day: it does not depend on how many knocks you recorded on purpose.</p>
+    <p class="small muted">Measured on clips the model did not see while training (${r.folds}-fold cross-validation${r.visits ? `, never splitting a visit; ${r.visits} visits` : ""}). ${rule.counted_days ?
+      `False alarms are counted on the sounds the detector saved on ${rule.counted_days} recent days. Unlabeled sounds count as false alarms, so the real number is lower if some were knocks. Someone at the door is not checked here.` :
+      "False alarms are the share of labeled everyday sounds that would alarm, times the sounds heard per day: it does not depend on how many knocks you recorded on purpose."}</p>
     ${rule.resolution_per_week !== undefined && rule.resolution_per_week > rule.budget_per_week ? `<p class="small" style="color:var(--warn)">Not enough labeled
       everyday sounds to check the budget yet: with ${rule.everyday_sounds}, a single false alarm already counts as ${rule.resolution_per_week} a week.
       About ${rule.sounds_needed} labeled sounds (a week of listening) are needed; "Not a knock" in bulk in Browse is the fast way.</p>` : ""}
     ${rule.met === false ? `<p class="small" style="color:var(--bad)">Even the highest threshold misses the budget: label the high-scoring sounds below, or check they are labeled right.</p>` : ""}
     </div>
+    ${doorPanel(r)}
     <div class="panel"><b>What the model got wrong</b>
     <p class="small muted" style="margin-top:4px">In the fair test. Listen to these first: a wrong label is the usual cause, and each one you fix or confirm teaches the next training most.</p>
     ${r.confusing.length ? `<div class="row" style="gap:8px">
@@ -965,7 +1023,8 @@ const FIELDS = [
   ["Training", [
     ["training", "model", "Model", "select", "What learns knock vs. not a knock from YAMNet's view of each sound. Boosted trees: a few hundred small decision trees, each correcting the ones before; they found more knocks in the fair test. Logistic regression: one weighted sum, faster to train. Applies from the next training; the Models list shows which each model used.",
       [["boosted_trees", "Boosted trees"], ["logistic", "Logistic regression"]]],
-    ["training", "false_alarms_per_week", "False alarms per week, at most", "number", "Training picks the threshold that finds the most sounds within this budget."],
+    ["training", "clip_check", "Check the whole clip", "bool", "After a sound ends, a second small model judges the whole clip by the rhythm of its hits, which tells knocks from footsteps better. Needs 20 clips of the label."],
+    ["training", "false_alarms_per_week", "False alarms per week, at most", "number", "Training picks the threshold that finds the most sounds within this budget. Counted before any check that someone is at the door."],
     ["training", "maybe_per_week", "“Maybe” alerts per week, at most", "number", "A second, lower threshold for a quiet heads-up about soft knocks, published to MQTT as maybe_threshold. Counted on top of the false alarms above."],
     ["training", "auto", "Retrain every week", "bool", "Once a week, if clips were labeled since the last training, train again. The new model replaces the active one only if it is better in the fair test; otherwise it waits in the Models list, with the reason. Needs the service running (not the UI alone)."],
     ["training", "auto_day", "Weekday", "select", null, [["sunday", "Sunday"], ["monday", "Monday"], ["tuesday", "Tuesday"], ["wednesday", "Wednesday"], ["thursday", "Thursday"], ["friday", "Friday"], ["saturday", "Saturday"]]],
@@ -1164,6 +1223,8 @@ document.querySelectorAll("#tabs button").forEach((b) => b.onclick = () => switc
 (async function init() {
   await refreshStatus();
   await loadQueue();
+  const linked = decodeURIComponent(location.hash).match(/^#clips=([\w.,-]+)$/); // a link to chosen clips
+  if (linked) { await openIds(linked[1].split(","), "From the link"); return; }
   const tab = store.get("tab", "label"); if (tab !== "label") switchTab(tab);
 })();
 </script>

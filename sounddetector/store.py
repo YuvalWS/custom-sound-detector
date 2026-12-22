@@ -19,7 +19,7 @@ import numpy as np
 
 from . import SAMPLE_RATE
 from .audio import read_wav, write_wav
-from .config import DEFAULT_CATEGORIES, KNOCK, NOT_KNOCK, UNSURE, valid_label
+from .config import DEFAULT_CATEGORIES, DOORS, KNOCK, NEIGHBOUR, NOT_KNOCK, OURS, UNSURE, valid_label
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +146,32 @@ class ClipStore:
             self.add_category(label)
         return self.update(clip_id, **fields)
 
+    # ---- whose door ----------------------------------------------------------------------
+    def set_seen(self, clip_id: str, seen: bool | None) -> dict:
+        """What the door camera saw during the sound: someone (our door), nobody (a neighbour's),
+        or None when it can't tell. Fills in the door unless it was set by hand."""
+        if seen is not None and not isinstance(seen, bool):
+            raise ValueError("seen must be true, false or null")
+        with self._lock:
+            fields = {"door_seen": seen}
+            if self.get(clip_id).get("door_by") != "hand":
+                fields.update(self._door_from_camera(seen))
+            return self.update(clip_id, **fields)
+
+    @staticmethod
+    def _door_from_camera(seen: bool | None) -> dict:
+        if seen is None:
+            return {"door": None, "door_by": None}
+        return {"door": OURS if seen else NEIGHBOUR, "door_by": "camera"}
+
+    def set_door(self, clip_id: str, door: str | None) -> dict:
+        """Set the door by hand, which the camera never overwrites. None goes back to the camera's answer."""
+        if door is None:
+            return self.update(clip_id, **self._door_from_camera(self.get(clip_id).get("door_seen")))
+        if door not in DOORS:
+            raise ValueError(f"door must be one of {', '.join(DOORS)}, or null")
+        return self.update(clip_id, door=door, door_by="hand")
+
     def group_ids(self, clip_id: str) -> list[str]:
         """The clips one sound was cut into (the clip limit), in time order: itself when it wasn't cut."""
         group = self.get(clip_id).get("group") or [clip_id]
@@ -219,6 +245,7 @@ class ClipStore:
                         "detections": [{**d, "offset": round(d["offset"] - offset, 2)}
                                        for d in meta.get("detections") or []
                                        if a / SAMPLE_RATE <= d.get("offset", -1) < b / SAMPLE_RATE]}
+                part.update({k: meta[k] for k in ("door", "door_by", "door_seen") if k in meta})
                 if meta.get("imported_from"):
                     part["imported_from"] = meta["imported_from"]
                     part["import_offset"] = round(float(meta.get("import_offset") or 0) + offset, 2)
