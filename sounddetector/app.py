@@ -13,9 +13,10 @@ import numpy as np
 from . import SAMPLE_RATE, __version__
 from .audio import LiveSource
 from .classifier import load_targets, model_path
+from .clipcheck import clip_score
 from .config import collection_mode, stream_url
 from .events import Event, Segmenter
-from .features import cache_features, clip_features, event_windows, sample_features, suggest_span, sustained_score
+from .features import cache_features, clip_features, event_windows, sample_features, suggest_span
 from .store import ClipStore
 from .suggest import Suggester
 from .suggest import model_file as suggest_file
@@ -67,7 +68,7 @@ def model_outputs(models: dict, feats: dict, samples: np.ndarray, suggester=None
     extra = {"label_suggestions": suggester.suggest(feats)} if suggester else {}
     for t, m in models.items():
         p = m.predict(emb)
-        scores[t] = round(sustained_score(p, feats["starts"], m.sustain), 3)
+        scores[t] = round(clip_score(m, p, feats["starts"], samples), 3)
         span = suggest_span(p, feats["starts"], samples)
         if span:
             spans[t] = span
@@ -223,7 +224,7 @@ class App:
         for target, model in self.models.items():
             p = float(model.predict(emb)[0])
             st = self.states[target]
-            if p < model.threshold:
+            if p < model.live_threshold:
                 st.run_start = None
                 continue
             if st.run_start is None:
@@ -336,6 +337,7 @@ class App:
             log.info("clip %s (%.1fs, peak %.0f dBFS) %s", saved["id"], saved["duration"], event.peak_dbfs,
                      ", ".join(f"{n} {s}" for n, s in saved["hints"]))
             fired = {t for _, t, _ in hits}
+            fired |= self._late_detections(saved, fired)
             if self.publisher:
                 for target in fired:
                     if target in self.models:
@@ -345,6 +347,20 @@ class App:
         except Exception:  # a failed save must never stop the audio loop
             log.exception("could not save clip")
             return None, set()
+
+    def _late_detections(self, clip: dict, fired: set) -> set:
+        """Turn on the targets the clip check hears in the whole clip but the live detector missed."""
+        late = set()
+        for target, m in self.models.items():
+            score = (clip.get("scores") or {}).get(target, 0.0)
+            if m.check is None or target in fired or score < m.threshold:
+                continue
+            st = self.states[target]
+            st.last_score, st.last_hit = score, self.ring.pos / SAMPLE_RATE
+            log.info("%s heard in the whole clip, score %.2f", target, score)
+            self._set_state(target, True)
+            late.add(target)
+        return late
 
     def _publish_clip(self, clips: list[dict], detected: dict, seconds: float | None = None) -> None:
         """One message per sound, with each model's score: Home Assistant picks its own thresholds.
@@ -391,6 +407,7 @@ class App:
             "events_seen": self.events_seen,
             "uptime_s": int(time.time() - self.started),
             "models": {t: {"threshold": m.threshold, "maybe_threshold": m.maybe_threshold, "sustain": m.sustain,
+                           "live_threshold": m.live_threshold, "clip_check": m.check is not None,
                            "trained_at": m.trained_at, "on": self.states[t].on} for t, m in self.models.items()},
             "yamnet": Path(self.yamnet.path).name,
         }

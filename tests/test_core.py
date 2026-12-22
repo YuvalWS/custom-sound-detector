@@ -235,7 +235,7 @@ def test_each_saved_clip_is_published_with_its_score():
             self.sent.append((target, info))
 
     class Model:
-        threshold, maybe_threshold = 0.9, 0.4
+        threshold, maybe_threshold, check = 0.9, 0.4, None
 
     app = object.__new__(App)
     app.models, app.publisher = {"knock": Model()}, Pub()
@@ -610,7 +610,8 @@ def test_live_detector_waits_for_the_sustain_time():
             return np.array([self.p], dtype=np.float32), None
 
     class Model:
-        threshold, sustain = 0.9, 0.4
+        threshold = live_threshold = 0.9
+        sustain, check = 0.4, None
 
         def predict(self, emb):
             return np.asarray(emb, dtype=np.float64)
@@ -747,7 +748,7 @@ def test_debug_collection_saves_only_likely_knocks(tmp_path):
     from sounddetector.events import Event
 
     class Model:
-        threshold, maybe_threshold, sustain = 0.9, 0.4, 0.0
+        threshold, maybe_threshold, sustain, check = 0.9, 0.4, 0.0, None
 
         def __init__(self, p):
             self.p = p
@@ -828,7 +829,7 @@ def test_one_sound_cut_by_the_clip_limit_is_one_alert(tmp_path):
     from sounddetector.events import Event
 
     class Model:
-        threshold, maybe_threshold, sustain = 0.9, 0.4, 0.0
+        threshold, maybe_threshold, sustain, check = 0.9, 0.4, 0.0, None
 
         def predict(self, emb):
             return np.full(len(np.atleast_2d(emb)), 0.2)
@@ -1103,3 +1104,135 @@ def test_one_clip_scored_by_every_model(tmp_path):
     seen = next(m["id"] for m in store.all() if m["label"] == "knock")
     assert [r["trained_on"] for r in score_with_every_model(store, FakeYamNet(), tmp_path, "knock", seen)] == [
         "knock", "knock"]
+
+
+def test_camera_sets_the_door_and_a_hand_edit_wins(tmp_path):
+    from sounddetector.apikeys import allowed
+    from sounddetector.web import Server
+
+    cfg = config.load(None)
+    cfg["data_dir"] = str(tmp_path)
+    store = ClipStore(tmp_path)
+    a, b, c = (store.save(noise(2), {"source": "door"}, enforce_rate=False)["id"] for _ in range(3))
+    for i in (a, b):
+        store.update(i, group=[a, b])
+    server = Server(cfg, store)
+    # The camera's answer covers every clip the sound was cut into.
+    server.set_door(a, {"seen": False, "group": True})
+    assert [store.get(i).get("door") for i in (a, b, c)] == ["neighbour", "neighbour", None]
+    assert store.get(b)["door_by"] == "camera"
+    # A hand edit wins over the camera, before and after it; clearing it brings the camera's answer back.
+    assert server.set_door(a, {"door": "ours"})["door_by"] == "hand"
+    assert store.set_seen(a, False)["door"] == "ours"
+    assert store.set_door(a, None)["door"] == "neighbour"
+    # A camera that can't tell leaves the door open rather than guessing.
+    assert store.set_seen(b, None)["door"] is None
+    assert [x["id"] for x in server.list_clips({"label": "all", "door": "neighbour"})["clips"]] == [a]
+    assert {x["id"] for x in server.list_clips({"label": "all", "door": "none"})["clips"]} == {b, c}
+    assert ClipStore(tmp_path).get(a)["door"] == "neighbour"  # saved with the clip
+    for bad in ({"door": "upstairs"}, {"seen": "yes"}, {}, {"door": "ours", "seen": True}):
+        with pytest.raises(ValueError):
+            server.set_door(a, bad)
+    assert store.get(a)["door"] == "neighbour"
+    assert allowed("labeling", "POST", ["api", "clips", a, "door"])
+
+
+def test_visits_keep_nearby_clips_together():
+    from sounddetector.train import visits
+
+    def at(t, **extra):
+        return {"recorded_at": f"2026-12-01T{t}+02:00", **extra}
+
+    v = visits([at("10:00:00"), at("12:00:00"), at("10:04:00"), at("10:08:00"),
+                at("10:00:00", imported_from="a.mp4"), at("10:00:00", imported_from="b.mp4"),
+                at("10:00:01", imported_from="a.mp4")])
+    assert v[0] == v[2] == v[3] and v[4] == v[6]
+    assert len({v[0], v[1], v[4], v[5]}) == 4
+
+
+def test_counted_threshold_fits_the_weekly_budget():
+    from sounddetector.train import counted_threshold
+
+    scores = np.array([0.95, 0.9, 0.8, 0.7, 0.6, 0.1])
+    c = counted_threshold(scores, 14, 1.0)  # two weeks, one a week: two may alarm
+    assert c["threshold"] == 0.81 and c["rule"]["above_threshold"] == 2 and c["rule"]["met"]
+    assert c["rule"]["estimated_per_week"] == 1.0
+    assert counted_threshold(scores, 14, 100)["threshold"] == 0.5  # never below the floor
+    crowded = counted_threshold(np.full(50, 1.0), 14, 1.0)
+    assert crowded["threshold"] == 0.99 and not crowded["rule"]["met"]
+
+
+def test_rhythm_tells_a_knock_from_a_single_thud():
+    from sounddetector.clipcheck import FEATURES, RHYTHM_FEATURES, features, rhythm
+
+    three = rhythm(knock(knock(knock(noise(3), 1.0), 1.2), 1.4))
+    one = rhythm(knock(noise(3), 1.0))
+    gap, gaps = RHYTHM_FEATURES.index("gap"), RHYTHM_FEATURES.index("knock_gaps")
+    assert three[gaps] == 2 and three[gap] == pytest.approx(0.2, abs=0.02) and one[gaps] == 0
+    for samples in (np.zeros(SAMPLE_RATE, np.int16), np.zeros(0, np.int16)):  # silence, nothing
+        f = features(np.zeros(0), np.zeros(0), samples)
+        assert f.shape == (len(FEATURES),) and np.isfinite(f).all()
+
+
+def _weeks_of_sounds(store):
+    """Three weeks: a visit with a knock on most days, a chime and an unlabeled thud on every day."""
+    import time
+
+    now = time.time()
+    for d in range(1, 25):
+        when = now - d * 86400 + 3600 * (d % 2)
+        k = store.save(knock(knock(noise(3), 1.0), 1.25), {"source": "door", "recorded_at": when}, enforce_rate=False)
+        store.set_label(k["id"], "knock")
+        store.set_seen(k["id"], d % 3 != 0)
+        c = store.save(chime(noise(3), 1.0), {"source": "door", "recorded_at": when + 900}, enforce_rate=False)
+        store.set_label(c["id"], "doorbell_chime")
+        store.set_seen(c["id"], False)
+        u = store.save(chime(noise(3), 1.0, freq=2000), {"source": "door", "recorded_at": when + 1800},
+                       enforce_rate=False)
+        store.set_seen(u["id"], True)
+
+
+def test_clip_check_is_trained_saved_and_reported_by_door(tmp_path):
+    from sounddetector.app import model_outputs
+    from sounddetector.features import sample_features
+    from sounddetector.train import train
+
+    store = ClipStore(tmp_path)
+    _weeks_of_sounds(store)
+    report = train(store, FakeYamNet(), "knock", tmp_path, false_alarms_per_week=2)
+    assert report["clip_check"] and report["grouped_by"] == "visit" and report["visits"] == 24
+    rule = report["threshold_rule"]
+    # Counted on the real sounds, unlabeled ones included, not scaled up from the labeled ones.
+    assert rule["counted_days"] >= 20 and rule["everyday_sounds"] == 48
+    doors = report["by_door"]
+    assert doors["ours"]["clips"] == 16 and doors["neighbour"]["clips"] == 8 and doors["unknown"]["clips"] == 0
+    assert doors["ours"]["found"] + doors["neighbour"]["found"] == report["cv"]["true_positives"]
+    assert all(t["per_week_at_door"] <= t["per_week"] for t in report["thresholds"])
+    assert report["maybe"]["threshold"] >= 0.5
+    model = load_targets(tmp_path, ["knock"], FakeYamNet.sha256)["knock"]
+    assert model.check and model.live_threshold == report["live_threshold"]
+
+    def score(samples):
+        return model_outputs({"knock": model}, sample_features(FakeYamNet(), samples), samples)["scores"]["knock"]
+
+    assert score(knock(knock(noise(3), 1.0), 1.25)) > 0.5 > score(chime(noise(3), 1.0))
+    # A threshold set by hand is for the clip's score; the live detector is never looser than it.
+    by_hand = load_targets(tmp_path, ["knock"], FakeYamNet.sha256, {"knock": 0.98})["knock"]
+    assert by_hand.threshold == 0.98 and by_hand.live_threshold >= 0.98
+    # Without the check, or with too few clips for it, the window score decides, as before.
+    plain = train(store, FakeYamNet(), "knock", tmp_path, clip_check=False, activate="always")
+    assert not plain["clip_check"] and plain["live_threshold"] == plain["threshold"]
+
+
+def test_a_knock_the_live_detector_missed_turns_the_sensor_on():
+    from sounddetector.app import App, TargetState
+
+    model = type("M", (), {"threshold": 0.7, "maybe_threshold": 0.6, "check": {}})()
+    app = object.__new__(App)
+    app.models, app.states, app.publisher = {"knock": model}, {"knock": TargetState()}, None
+    app.ring = Ring(30)
+    assert app._late_detections({"scores": {"knock": 0.65}}, set()) == set()
+    assert not app.states["knock"].on
+    assert app._late_detections({"scores": {"knock": 0.8}}, {"knock"}) == set()  # it had fired already
+    assert app._late_detections({"scores": {"knock": 0.8}}, set()) == {"knock"}
+    assert app.states["knock"].on

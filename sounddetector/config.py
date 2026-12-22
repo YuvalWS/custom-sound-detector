@@ -15,6 +15,12 @@ KNOCK = "knock"
 NOT_KNOCK = "not_knock"
 UNSURE = "unsure"  # kept, but never used for training
 
+# Whose door a sound was at. Not a label: a knock next door is still a knock, and calling it
+# "not a knock" would teach the model to miss the ones here.
+OURS = "ours"
+NEIGHBOUR = "neighbour"
+DOORS = (OURS, NEIGHBOUR)
+
 DEFAULT_CATEGORIES = [
     "footsteps",
     "voice",
@@ -124,8 +130,12 @@ DEFAULTS: dict = {
         "model": "boosted_trees",
         "min_positive_clips": 5,
         "min_negative_clips": 10,
+        # Judge each whole clip with a second small model, by the rhythm of its hits, once there
+        # are 20 clips of the target (see clipcheck.py). On 109 knocks (2026-12-22) it found 90%
+        # with half the false alarms, at a threshold of 0.69 instead of 0.28.
+        "clip_check": True,
         # The threshold is set so that the model would have raised at most this many false
-        # alarms per week on the sounds you labeled, scaled to how many sounds a day it hears.
+        # alarms per week, counted on the sounds the detector saved in the last four weeks.
         "false_alarms_per_week": 1.0,
         # A second, looser threshold for a quiet "maybe a knock" heads-up, set the same way
         # with this many more false alarms a week on top of false_alarms_per_week. Published
@@ -165,7 +175,7 @@ EDITABLE = {
     "mqtt": ["enabled", "host", "port", "username", "password"],
     "collection": ["mode", "enabled", "debug_min_score", "min_dbfs", "trigger_db", "max_clips_per_hour", "max_disk_mb"],
     "detection": ["targets", "off_delay", "min_hits", "thresholds"],
-    "training": ["model", "false_alarms_per_week", "maybe_per_week", "auto", "auto_day", "auto_hour"],
+    "training": ["model", "clip_check", "false_alarms_per_week", "maybe_per_week", "auto", "auto_day", "auto_hour"],
     "web": ["password"],
 }
 SECRETS = {("source", "password"), ("mqtt", "password"), ("web", "password")}

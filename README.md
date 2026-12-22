@@ -179,13 +179,21 @@ A good first dataset:
 
 - Positives are clips labeled with the target. Negatives are all other labeled clips,
   `not_knock` and every category. `unsure` and unlabeled clips are left out.
-- Evaluation is 5-fold cross-validation by clip: the numbers come from clips the model did
-  not see. Every window of a held-out clip is scored, as the live detector hears it.
+- Evaluation is 5-fold cross-validation by visit (clips within 5 minutes of each other): the
+  numbers come from visits the model did not see, so a visitor's second knock is never tested
+  on a model that learned the first. Every window of a held-out clip is scored, as the live
+  detector hears it.
 - **A knock must last.** A clip's score is the level its window scores stay at for a
   *sustain* time (0 to 0.8 s): a knock is a series of hits that keeps the score high, while
   one click or clack scores high only briefly. Training tries each sustain time and keeps
   the one that finds the most knocks within the false-alarm budget; the live detector then
   needs the score above the threshold for that long before it reports a knock.
+- **The whole clip is checked** (`training.clip_check`, on by default). Once there are 20
+  target clips, a second small model judges each clip after its sound ends, by the rhythm of
+  its hits: how many, how evenly spaced, how sharply they fade. Knocks and footsteps sound
+  alike hit by hit, but not as a series. `threshold` and `maybe_threshold` then apply to this
+  score. The live detector, which can't wait for the end, keeps its own stricter threshold
+  (`live_threshold`); a knock only the check hears turns the sensor on a second or so later.
 - **Soft knocks.** Training also picks a lower `maybe_threshold`
   (`training.maybe_per_week`, 7 a week on top of the false alarms), for a quiet heads-up about knocks it is less sure
   of. Optionally, `training.quieter_copies_db: [-8, -16]` also learns from copies of every
@@ -199,14 +207,14 @@ A good first dataset:
   between them and press S, then label each part. Undo puts the clip back.
 - **The threshold is set by false alarms, not by precision.** Precision on your labels depends
   on how many knocks you recorded on purpose, so it says little about real life. Instead,
-  the share of labeled everyday sounds that would alarm, times how many sounds a day the
-  detector hears (it counts them), gives false alarms per week. The threshold is the lowest
+  training counts the false alarms each threshold would have raised on the sounds the detector
+  saved in the last four weeks (unlabeled ones count as false alarms), and takes the lowest
   one (so the most knocks found) that stays within `training.false_alarms_per_week`, 1 by
-  default. With few labeled everyday sounds the estimate is coarse; the report says how many
-  are needed to check the budget at all. Until a full day has been counted, no labeled
-  everyday sound may alarm. The threshold never goes below 0.5, where the model itself starts
-  saying "yes": the budget can only raise it, so kinds of sound nobody labeled don't slip
-  through a low threshold. Override it per target with `detection.thresholds`.
+  default. With fewer than 7 days of sounds it falls back to an estimate: the share of labeled
+  everyday sounds that would alarm, times how many sounds a day the detector hears. That one
+  errs on the high side, since people label the sounds that resemble a knock. No threshold
+  goes below 0.5, where the model itself starts saying "yes". Override it per target with
+  `detection.thresholds`.
 - At least 5 target clips and 10 others are needed.
 
 **Label suggestions.** Every training also trains one more model, over all your labels at
@@ -262,6 +270,22 @@ right away: the first check is at the next chosen time, and a check missed while
 down is made up once. It runs inside the service, so it needs `sound-detector run`, not
 `sound-detector ui` alone.
 
+## Whose door
+
+In a building, some knocks are at a neighbour's door. They sound the same, so label them
+**Knock** too: called "not a knock", they would teach the model to miss yours. Whose door it
+was is kept beside the label:
+
+- A door camera sets it. Post `{"seen": true}` (someone was there) or `{"seen": false}` to
+  `/api/clips/<clip_id>/door`, with `"group": true` for every clip of a long sound.
+- You can change it in the Label tab (O our door, B a neighbour's), in bulk in Browse, or by
+  posting `{"door": "ours"}` or `{"door": "neighbour"}` to the same address. `/label` takes
+  `door` too, so one button can set both. A door set by hand is never overwritten by the
+  camera; `{"door": null}` goes back to the camera's answer.
+- The training report shows how many knocks were found at each door.
+
+The door does not affect what the model learns.
+
 ## Home Assistant
 
 With MQTT discovery on (the default), every trained target appears as two entities:
@@ -299,7 +323,7 @@ The knock sensor (`ON`/`OFF`) never waits for this: it turns on at the first hit
 
 - `threshold` is the alarm threshold training chose, within `training.false_alarms_per_week`.
 - `maybe_threshold` is a lower one, within `training.maybe_per_week` (7 by default) more
-  false alarms a week on top of the alarm budget: soft or unusual knocks often land between
+  false alarms a week on top of the alarm budget, and at least 0.5: soft or unusual knocks often land between
   the two. Use it for a quiet heads-up, not an alarm.
   Both come with every message, so a retrain moves them without touching Home Assistant.
 - `audio` is relative to the web UI (`http://<host>:8080/`) and needs its login. Add

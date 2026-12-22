@@ -38,6 +38,11 @@ class TargetModel:
         self.maybe_threshold = min(float(data.get("maybe_threshold", self.threshold)), self.threshold)
         # Seconds the score must stay above the threshold (0 for models trained before it).
         self.sustain = float(data.get("sustain", 0.0))
+        # The clip check (clipcheck.py), None for models without one. With it, `threshold` is
+        # for the whole clip's score; the live detector, which hears one window at a time, has
+        # its own, stricter threshold.
+        self.check: dict | None = data.get("check")
+        self.live_threshold = float(data.get("live_threshold", self.threshold))
         self.yamnet_sha256: str = data.get("yamnet_sha256", "")
         self.trained_at: str = data.get("trained_at", "")
 
@@ -228,5 +233,6 @@ def load_targets(data_dir, targets, yamnet_sha256: str, thresholds: dict | None 
         if thresholds and target in thresholds:
             model.threshold = float(thresholds[target])
             model.maybe_threshold = min(model.maybe_threshold, model.threshold)
+            model.live_threshold = max(model.live_threshold, model.threshold) if model.check else model.threshold
         models[target] = model
     return models
