@@ -213,7 +213,8 @@ A good first dataset:
   default. With fewer than 7 days of sounds it falls back to an estimate: the share of labeled
   everyday sounds that would alarm, times how many sounds a day the detector hears. That one
   errs on the high side, since people label the sounds that resemble a knock. No threshold
-  goes below 0.5, where the model itself starts saying "yes". Override it per target with
+  goes below 0.5, where the model itself starts saying "yes". Then it moves the threshold
+  halfway up to the weakest knock it still finds: the same knocks, fewer false alarms. Override it per target with
   `detection.thresholds`.
 - At least 5 target clips and 10 others are needed.
 
